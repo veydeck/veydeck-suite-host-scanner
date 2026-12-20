@@ -9,20 +9,20 @@ importers:
   .:
     dependencies:
       '@veydeck/icons':
-        specifier: 0.1.0-alpha.1
-        version: 0.1.0-alpha.1
+        specifier: 0.1.0
+        version: 0.1.0
       '@veydeck/suite-sdk':
-        specifier: 0.1.0-alpha.1
-        version: 0.1.0-alpha.1
+        specifier: 0.1.0
+        version: 0.1.0
       '@veydeck/tokens':
-        specifier: 0.1.0-alpha.1
-        version: 0.1.0-alpha.1
+        specifier: 0.1.0
+        version: 0.1.0
       '@veydeck/vue':
-        specifier: 0.1.0-alpha.1
-        version: 0.1.0-alpha.1(vue@3.5.39(typescript@6.0.3))
+        specifier: 0.1.0
+        version: 0.1.0(vue@3.5.39(typescript@6.0.3))
       axios:
         specifier: ^1.15.2
-        version: 1.18.1
+        version: 1.18.1(debug@4.4.3)
       echarts:
         specifier: ^6.0.0
         version: 6.1.0
@@ -523,17 +523,20 @@ packages:
     resolution: {integrity: sha512-4g3BLxfdTMy8iZG0MaBkadnlRrCJ74cQiFbyEVMrkwIoqdyaXXQM22cotDvrl4x28wgIZ9rEJRoM+mmhSJpJ1g==}
     engines: {node: ^18.18.0 || ^20.9.0 || >=21.1.0}
 
-  '@veydeck/icons@0.1.0-alpha.1':
-    resolution: {integrity: sha512-2BA+gZgC0WO6JOB1y/Kqm9RDMWdhhhWAtJpJHn9eX/9t4Mk1S/tkIsDUZ4Zie+9GRR5ZRa6xAP+fJEXK/tRYEA==}
+  '@veydeck/icons@0.1.0':
+    resolution: {integrity: sha512-jDnf4tEFwZFgdWJ5fG7YWbPdsuL3VhIWBC8rWU2AvzH6ZJvgtz+/beNSSN4ieiAHjrAT8I2+tJiygz63L6p7vw==}
 
-  '@veydeck/suite-sdk@0.1.0-alpha.1':
-    resolution: {integrity: sha512-Od8bkWRatz0JiFXCwYqNY7ghH7/zEgtGSTiBtNfYSLAVCK70NmdR1idGM0RUBNI6Q9MYtaAXBuKQjzwFm+TAHQ==}
+  '@veydeck/locale@0.1.0':
+    resolution: {integrity: sha512-OLHcDuRDJzjsgUv8hXlxnrk07AXHLombbJXMxl1XEu8w5TCSCptHJGX3WQ6OjVa+aN4cd+tY8fv8w2VHadES+w==}
 
-  '@veydeck/tokens@0.1.0-alpha.1':
-    resolution: {integrity: sha512-ie4L9SNDtMSpihok2ry98SUpS84fi3FFCWcipEnW61ntQIrUY5bipOVSPQuGrYZwt2jJ2apf6fQZhZ0+uo+sRA==}
+  '@veydeck/suite-sdk@0.1.0':
+    resolution: {integrity: sha512-krCDtC0TLDMOTN9YjkCz79Ukbhnqi6CwXNcRmXPGsuX0AOjONVFYLg+zDg3Cfm9eruljFUnhiTRqEOYwZv5HhQ==}
 
-  '@veydeck/vue@0.1.0-alpha.1':
-    resolution: {integrity: sha512-z9qlutQ94I1Js6gDWO5fMnO2nCk7Kgr+rCda2BtSKk2ExQ4pfGbPWTpQV1XLu084LtkN6VOuJgOdF7Xih2D7uQ==}
+  '@veydeck/tokens@0.1.0':
+    resolution: {integrity: sha512-v4+xkgRVe6taFZkPpKfla2haZ57pKpB3GB+s0BGk6FYr65hFC0FmoCFBg5hwlrsi0RKtBrFjKaSK0Mxd+dRing==}
+
+  '@veydeck/vue@0.1.0':
+    resolution: {integrity: sha512-2aVUIPKv/UntGcfaomph5Lscn/rRBEyYExEauKRFeVrwVMYiSfY+DXvTE8N176VeAbl64TdJRmkQ6zRhoVWoZw==}
     peerDependencies:
       vue: ^3.0.0
 
@@ -1559,6 +1562,7 @@ packages:
     engines: {node: '>=v14.21.3'}
     peerDependencies:
       vite: ^6.0.0 || ^7.0.0 || ^8.0.0
+      vue: '*'
 
   vite-plugin-vue-inspector@6.0.0:
     resolution: {integrity: sha512-OpyITJLgZNibxlrik1EmRtvXHDjLRxNPsWkGFTERZs2LgMEdG4W0WoFt5GIgp3a3jRou+eJR8U1zOBk/XQgEbw==}
@@ -2171,16 +2175,19 @@ snapshots:
       '@typescript-eslint/types': 8.62.1
       eslint-visitor-keys: 5.0.1
 
-  '@veydeck/icons@0.1.0-alpha.1': {}
+  '@veydeck/icons@0.1.0': {}
 
-  '@veydeck/suite-sdk@0.1.0-alpha.1': {}
+  '@veydeck/locale@0.1.0': {}
 
-  '@veydeck/tokens@0.1.0-alpha.1': {}
+  '@veydeck/suite-sdk@0.1.0': {}
 
-  '@veydeck/vue@0.1.0-alpha.1(vue@3.5.39(typescript@6.0.3))':
+  '@veydeck/tokens@0.1.0': {}
+
+  '@veydeck/vue@0.1.0(vue@3.5.39(typescript@6.0.3))':
     dependencies:
-      '@veydeck/icons': 0.1.0-alpha.1
-      '@veydeck/tokens': 0.1.0-alpha.1
+      '@veydeck/icons': 0.1.0
+      '@veydeck/locale': 0.1.0
+      '@veydeck/tokens': 0.1.0
       vue: 3.5.39(typescript@6.0.3)
 
   '@vitejs/plugin-vue@6.0.7(vite@8.1.0(@types/node@24.13.2)(jiti@2.7.0)(yaml@2.9.0))(vue@3.5.39(typescript@6.0.3))':
@@ -2388,9 +2395,9 @@ snapshots:
 
   asynckit@0.4.0: {}
 
-  axios@1.18.1:
+  axios@1.18.1(debug@4.4.3):
     dependencies:
-      follow-redirects: 1.16.0
+      follow-redirects: 1.16.0(debug@4.4.3)
       form-data: 4.0.6
       https-proxy-agent: 5.0.1
       proxy-from-env: 2.1.0
@@ -2654,7 +2661,9 @@ snapshots:
 
   flatted@3.4.2: {}
 
-  follow-redirects@1.16.0: {}
+  follow-redirects@1.16.0(debug@4.4.3):
+    optionalDependencies:
+      debug: 4.4.3
 
   form-data@4.0.6:
     dependencies:
@@ -3153,10 +3162,10 @@ snapshots:
       vite: 8.1.0(@types/node@24.13.2)(jiti@2.7.0)(yaml@2.9.0)
       vite-plugin-inspect: 11.4.1(vite@8.1.0(@types/node@24.13.2)(jiti@2.7.0)(yaml@2.9.0))
       vite-plugin-vue-inspector: 6.0.0(vite@8.1.0(@types/node@24.13.2)(jiti@2.7.0)(yaml@2.9.0))
+      vue: 3.5.39(typescript@6.0.3)
     transitivePeerDependencies:
       - '@nuxt/kit'
       - supports-color
-      - vue
 
   vite-plugin-vue-inspector@6.0.0(vite@8.1.0(@types/node@24.13.2)(jiti@2.7.0)(yaml@2.9.0)):
     dependencies:

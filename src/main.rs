@@ -74,6 +74,8 @@ struct CancelTaskResponse {
     status: String,
 }
 
+mod entry;
+
 #[tokio::main]
 async fn main() {
     init_logging();
@@ -121,11 +123,9 @@ async fn main() {
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     tracing::info!(address = %addr, "host scanner listening");
 
-    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+    entry::serve(addr, app, shutdown_signal())
         .await
-        .unwrap();
+        .expect("HTTPS 入口启动失败");
 }
 
 async fn shutdown_signal() {
