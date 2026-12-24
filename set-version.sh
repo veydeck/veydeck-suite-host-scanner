@@ -3,13 +3,13 @@ set -euo pipefail
 
 # 读取或更新套件版本，需要 Python 3.11 或更高版本。
 if [[ $# -ne 1 ]]; then
-  echo "用法：$0 <版本> | --print" >&2
+  echo "用法：$0 <版本> | --print | --check" >&2
   exit 1
 fi
 
 cd "$(dirname "${BASH_SOURCE[0]}")"
 python3 - "$1" <<'PYTHON'
-"""以 Cargo.toml 为准，仅同步当前套件在 Cargo.lock 中的版本。"""
+"""以 Cargo.toml 为准，同步套件锁定版本和发布运行名称。"""
 
 import re
 import sys
@@ -48,20 +48,40 @@ try:
         print(package["version"])
         sys.exit(0)
 
-    version = sys.argv[1]
+    check = sys.argv[1] == "--check"
+    version = package["version"] if check else sys.argv[1]
     validate(version)
     name = re.escape(package["name"])
     locked = lock.read_text()
     updated = replace_version(original, r"^\[package\][^\n]*\n", version)
     synced = replace_version(locked, rf'^\[\[package\]\]\nname = "{name}"\n', version)
-    if synced != locked:
-        lock.write_text(synced)
+    # Actions 在任务启动前确定运行名称，需在设置版本时同步。
+    workflow = Path(".github/workflows/publish-image.yml")
+    source = workflow.read_text()
+    title, count = re.subn(
+        r"^(run-name: Publish veydeck/host-scanner:)[^\s]+$",
+        lambda m: m[1] + version, source, flags=re.MULTILINE,
+    )
+    if count != 1:
+        raise ValueError(f"无法唯一定位 {workflow} 中的 run-name")
+    pending = {manifest: (original, updated), lock: (locked, synced), workflow: (source, title)}
+    if check:
+        for path, (before, after) in pending.items():
+            if before != after:
+                raise ValueError(f"{path} 与套件版本 {version} 不一致，请运行 ./set-version.sh {version}")
+        print(version)
+        sys.exit(0)
+
+    written = []
     try:
-        if updated != original:
-            manifest.write_text(updated)
+        for path, (before, after) in pending.items():
+            if before != after:
+                written.append(path)
+                path.write_text(after)
     except OSError:
-        if synced != locked:
-            lock.write_text(locked)
+        for path in written:
+            if path.read_text() != pending[path][0]:
+                path.write_text(pending[path][0])
         raise
     print(f"套件版本已同步为 {version}。")
 except (OSError, ValueError, KeyError, TypeError) as error:

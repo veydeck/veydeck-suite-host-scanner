@@ -27,6 +27,8 @@ docker run --rm \
 
 使用 `./set-version.sh <版本>` 更新套件版本并同步 `Cargo.lock`。在 GitHub Actions 中手动运行 `Publish Docker Image` 时，工作流直接读取所选提交的版本。已有同名标签指向其他提交时会中止发布。
 
+设置版本时会同步更新 GitHub Actions 运行名称（`Publish 镜像仓库:版本`）。发布前自动执行 `./set-version.sh --check`，版本不一致时停止发布。
+
 本仓库只维护套件源码和 Docker 镜像。`.vsp` 套件交付包由 `veydeck-suites` 仓库统一维护和发布。
 
 在 Veydeck 内运行时，后端通过 Suite Runtime SDK 使用 `operation-logs.write` 能力上报扫描提交、终态和删除事件；运行时令牌仅挂载到后端容器。
