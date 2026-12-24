@@ -3,6 +3,11 @@ import type { ToastItem } from "@veydeck/vue";
 import axios from "axios";
 import { t } from "@/i18n";
 import {
+  formatTarget,
+  normalizeTarget,
+  targetHosts,
+} from "@/preferences/scanTarget";
+import {
   configStorageKey,
   readConfig,
   type ScanConfig,
@@ -66,6 +71,10 @@ export function useHostScanner() {
     | null
   >(null);
 
+  const singleTargetDraft = computed(
+    () =>
+      normalizeTarget(configDraft.value?.cidr ?? "")?.endsWith("/32") ?? false,
+  );
   const currentTaskId = ref<string | null>(null);
   const scanProgress = ref(0);
   const scannedHosts = ref(0);
@@ -178,41 +187,10 @@ export function useHostScanner() {
   }
 
   /**
-   * @description 将受支持的 IPv4 CIDR 转换为网格 IP 列表。
-   */
-  function parseCidr(cidrValue: string): string[] {
-    if (!/^(?:\d{1,3}\.){3}\d{1,3}\/\d{2}$/.test(cidrValue.trim())) return [];
-    const [ip, maskValue] = cidrValue.trim().split("/");
-    if (!ip || !maskValue) return [];
-
-    const mask = Number.parseInt(maskValue, 10);
-    if (!Number.isInteger(mask) || mask < 24 || mask > 32) return [];
-
-    const octets = ip.split(".").map(Number);
-    if (
-      octets.length !== 4 ||
-      octets.some((item) => !Number.isInteger(item) || item < 0 || item > 255)
-    ) {
-      return [];
-    }
-
-    // 支持的前缀均不短于 /24，只需将末段对齐到子网边界。
-    // 与后端 hosts() 一致，/31 和 /32 保留全部地址。
-    const blockSize = 2 ** (32 - mask);
-    const network = Math.floor(octets[3]! / blockSize) * blockSize;
-    const excluded = mask < 31 ? 1 : 0;
-    const prefix = octets.slice(0, 3).join(".");
-    return Array.from(
-      { length: blockSize - 2 * excluded },
-      (_, index) => `${prefix}.${network + excluded + index}`,
-    );
-  }
-
-  /**
    * @description 根据当前 CIDR 重置主机网格为空闲状态。
    */
   function initIpGrid() {
-    const list = parseCidr(preferences.value.cidr);
+    const list = targetHosts(preferences.value.cidr);
     ipList.value = list;
     Object.keys(ipStates).forEach((ip) => delete ipStates[ip]);
     list.forEach((ip) => {
@@ -225,8 +203,9 @@ export function useHostScanner() {
     try {
       storageKey = await configStorageKey();
       const saved = readConfig(storageKey);
-      if (saved && parseCidr(saved.config.cidr).length) {
-        preferences.value = saved.config;
+      const cidr = saved && normalizeTarget(saved.config.cidr);
+      if (saved && cidr) {
+        preferences.value = { ...saved.config, cidr };
         animation.value = saved.animation;
       }
     } catch {
@@ -239,6 +218,7 @@ export function useHostScanner() {
     configError.value = "";
     configDraft.value = {
       ...displayedConfig.value,
+      cidr: formatTarget(displayedConfig.value.cidr),
       animation: animation.value,
       readOnly: isScanning.value,
     };
@@ -247,25 +227,23 @@ export function useHostScanner() {
   /** 只更新下次扫描的参数，保留当前报告的网格和统计。 */
   function saveConfig() {
     const draft = configDraft.value;
-    if (
-      !draft ||
-      draft.readOnly ||
-      isScanning.value ||
-      !draft.timeout ||
-      !draft.maxConcurrency
-    )
-      return;
-    const target = draft.cidr.trim();
-    if (!parseCidr(target).length) {
+    if (!draft || draft.readOnly || isScanning.value || !draft.timeout) return;
+    const target = normalizeTarget(draft.cidr);
+    if (!target) {
       configError.value = t.value.invalidCidrError;
       return;
     }
+    // 隐藏的并发字段不参与单主机校验，也不覆盖已保存的网段设置。
+    const maxConcurrency = singleTargetDraft.value
+      ? preferences.value.maxConcurrency
+      : draft.maxConcurrency;
+    if (!maxConcurrency) return;
     const config: ScanConfig = {
       cidr: target,
       scanType: draft.scanType,
       ports: draft.ports,
       timeout: draft.timeout,
-      maxConcurrency: draft.maxConcurrency,
+      maxConcurrency,
     };
     preferences.value = config;
     animation.value = draft.animation;
@@ -344,11 +322,9 @@ export function useHostScanner() {
   function applyReport({ task, results, offline_hosts }: TaskReport) {
     const sameTask =
       currentTaskId.value === task.id || selectedTask.value?.id === task.id;
-    const expanded = new Set(
+    const expanded = new Map(
       sameTask
-        ? currentResults.value
-            .filter((item) => item.expanded)
-            .map((item) => item.host)
+        ? currentResults.value.map((item) => [item.host, item.expanded])
         : [],
     );
     const records = results.map((result) => {
@@ -359,9 +335,13 @@ export function useHostScanner() {
       } catch {
         /* 无法解析的历史记录仍保留主机摘要。 */
       }
-      return { ...result, parsedPorts, expanded: expanded.has(result.host) };
+      return {
+        ...result,
+        parsedPorts,
+        expanded: expanded.get(result.host) ?? task.total_hosts === 1,
+      };
     });
-    const hosts = parseCidr(task.cidr);
+    const hosts = targetHosts(task.cidr);
     const offline = new Set(offline_hosts);
     const confirmed = new Set([
       ...offline,
@@ -559,7 +539,7 @@ export function useHostScanner() {
       ports: JSON.stringify(parsedPorts),
       detail: result.detail,
       parsedPorts,
-      expanded: existing?.expanded ?? false,
+      expanded: existing?.expanded ?? totalHosts.value === 1,
     };
 
     if (index >= 0) {
@@ -636,7 +616,7 @@ export function useHostScanner() {
    */
   async function startScan() {
     if (isScanning.value) return;
-    const hosts = parseCidr(preferences.value.cidr);
+    const hosts = targetHosts(preferences.value.cidr);
     if (hosts.length === 0) {
       openConfig();
       configError.value = t.value.invalidCidrError;
@@ -839,11 +819,19 @@ export function useHostScanner() {
   return {
     networkInfo,
     isFetchingEnv,
-    cidr: computed(() => displayedConfig.value.cidr),
+    targetLabel: computed(() => formatTarget(displayedConfig.value.cidr)),
+    singleTargetDraft,
+    singleHost: computed(() =>
+      ipList.value.length === 1 ? ipList.value[0] : undefined,
+    ),
     scanType: computed(() => displayedConfig.value.scanType),
     scanTypeOptions,
     animation,
-    displayConcurrency: computed(() => displayedConfig.value.maxConcurrency),
+    displayConcurrency: computed(() =>
+      displayedConfig.value.cidr.endsWith("/32")
+        ? undefined
+        : displayedConfig.value.maxConcurrency,
+    ),
     initializing,
     currentTaskId,
     configDraft,

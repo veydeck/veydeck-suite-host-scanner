@@ -16,12 +16,15 @@ import {
 import HostGridPanel from "@/components/HostGridPanel.vue";
 import { useHostScanner } from "@/composables/useHostScanner";
 import { t } from "@/i18n";
+import { formatTarget } from "@/preferences/scanTarget";
 import type { HostScanResult, ScanTask, PortScanDetail } from "@/types/scanner";
 
 const {
   networkInfo,
   isFetchingEnv,
-  cidr,
+  targetLabel,
+  singleTargetDraft,
+  singleHost,
   scanType,
   scanTypeOptions,
   animation,
@@ -127,6 +130,16 @@ function taskStatusLabel(status?: string) {
   }
 }
 
+/** 单主机无资产时仍展示本次结果，避免把无响应、停止和待扫描混为一谈。 */
+const singleHostStatus = computed(() => {
+  if (!singleHost.value) return "";
+  if (isScanning.value || !selectedTask.value) return taskStatus.value;
+  const state = ipStates[singleHost.value]?.status;
+  if (state === "offline") return t.value.legendOffline;
+  if (state === "unknown") return t.value.legendUnknown;
+  return taskStatus.value;
+});
+
 type WorkspacePanel = "hosts" | "report";
 const workspaceMedia = window.matchMedia(
   "(min-width: 1000px) and (min-height: 700px)",
@@ -139,7 +152,10 @@ const hostsVisible = computed(
   () => splitView.value || activePanel.value === "hosts",
 );
 const reportVisible = computed(
-  () => splitView.value || activePanel.value === "report",
+  () =>
+    Boolean(singleHost.value) ||
+    splitView.value ||
+    activePanel.value === "report",
 );
 
 /** 缩小时保留最近操作的面板，放大后恢复原来的展开方式。 */
@@ -301,14 +317,16 @@ function portBannerText(port: PortScanDetail) {
             <div class="config-summary" data-slot="config-summary">
               <strong>{{ isScanning ? t.scanConfig : t.nextScan }}</strong>
               <dl>
-                <dt>{{ t.targetNetwork }}</dt>
-                <dd class="font-mono">{{ cidr }}</dd>
+                <dt>{{ t.scanTarget }}</dt>
+                <dd class="font-mono">{{ targetLabel }}</dd>
                 <dt>{{ t.scanMode }}</dt>
                 <dd>
                   {{ scanType === "tcp" ? t.tcpModeLabel : t.icmpModeLabel }}
                 </dd>
-                <dt>{{ t.concurrencyLimit }}</dt>
-                <dd>{{ displayConcurrency ?? "—" }}</dd>
+                <template v-if="displayConcurrency !== undefined">
+                  <dt>{{ t.concurrencyLimit }}</dt>
+                  <dd>{{ displayConcurrency ?? "—" }}</dd>
+                </template>
               </dl>
             </div>
             <div class="progress-bar-container" data-slot="scan-progress">
@@ -317,7 +335,7 @@ function portBannerText(port: PortScanDetail) {
                 <span>{{ progress }}%</span>
               </div>
               <div v-if="selectedTask && !isScanning" class="report-target">
-                {{ t.reportTarget(selectedTask.cidr) }}
+                {{ t.reportTarget(formatTarget(selectedTask.cidr)) }}
               </div>
               <div
                 class="progress-bar-track"
@@ -410,6 +428,7 @@ function portBannerText(port: PortScanDetail) {
           data-ui="realtime-panels"
         >
           <HostGridPanel
+            v-if="!singleHost"
             :ip-list="ipList"
             :ip-states="ipStates"
             :results="currentResults"
@@ -428,29 +447,59 @@ function portBannerText(port: PortScanDetail) {
             data-ui="asset-report"
             :class="{ collapsed: !reportVisible }"
           >
-            <button
-              type="button"
-              class="panel-header panel-toggle"
+            <component
+              :is="singleHost ? 'div' : 'button'"
+              :type="singleHost ? undefined : 'button'"
+              class="panel-header"
+              :class="{ 'panel-toggle': !singleHost }"
               data-slot="header"
-              :aria-expanded="reportVisible"
-              @click="toggleWorkspacePanel('report')"
+              :aria-expanded="singleHost ? undefined : reportVisible"
+              @click="!singleHost && toggleWorkspacePanel('report')"
             >
-              <VeyIcon class="panel-chevron" name="chevron-down" :size="16" />
+              <VeyIcon
+                v-if="!singleHost"
+                class="panel-chevron"
+                name="chevron-down"
+                :size="16"
+              />
               <VeyIcon name="server" :size="16" />
               <span>{{ t.assetReport }}</span>
               <span class="panel-count">{{
                 t.itemsCount(currentResults.length)
               }}</span>
-            </button>
+            </component>
             <div
               v-show="reportVisible"
               class="panel-body report-scroll"
               :class="{ 'empty-state': !currentResults.length }"
               data-ui="report-list"
-              @focusin="activePanel = 'report'"
+              @focusin="!singleHost && (activePanel = 'report')"
             >
+              <div
+                v-if="singleHost && !currentResults.length"
+                class="single-host-state"
+                role="status"
+                data-ui="single-host-state"
+              >
+                <div
+                  class="single-host-mark"
+                  :class="{ 'is-scanning': animateScan }"
+                  aria-hidden="true"
+                >
+                  <VeyIcon
+                    :name="
+                      ipStates[singleHost]?.status === 'offline'
+                        ? 'host-unresponsive'
+                        : 'server'
+                    "
+                    :size="32"
+                  />
+                </div>
+                <strong class="font-mono">{{ singleHost }}</strong>
+                <span>{{ singleHostStatus }}</span>
+              </div>
               <VeyEmpty
-                v-if="currentResults.length === 0"
+                v-else-if="currentResults.length === 0"
                 icon="network"
                 :description="t.realtimeReportDesc"
               />
@@ -590,7 +639,9 @@ function portBannerText(port: PortScanDetail) {
                     :aria-busy="openingTask === task.id"
                     @click="handleHistoryItemClick(task.id)"
                   >
-                    <span class="history-cidr font-mono">{{ task.cidr }}</span>
+                    <span class="history-cidr font-mono">{{
+                      formatTarget(task.cidr)
+                    }}</span>
                     <span class="history-meta">
                       <span>{{
                         t.scanMethod(
@@ -656,8 +707,10 @@ function portBannerText(port: PortScanDetail) {
         @submit.prevent="saveConfig"
       >
         <VeyFormItem
-          :label="t.targetCidr"
+          :label="t.scanTarget"
           for="scan-cidr"
+          :hint="configDraft.readOnly || configError ? undefined : t.targetHint"
+          hint-id="scan-target-hint"
           :error="configError"
           error-id="cidr-error"
         >
@@ -666,7 +719,13 @@ function portBannerText(port: PortScanDetail) {
             v-model="configDraft.cidr"
             :placeholder="t.cidrPlaceholder"
             :invalid="!!configError"
-            :aria-describedby="configError ? 'cidr-error' : undefined"
+            :aria-describedby="
+              configError
+                ? 'cidr-error'
+                : configDraft.readOnly
+                  ? undefined
+                  : 'scan-target-hint'
+            "
             :disabled="configDraft.readOnly"
             @update:model-value="configError = ''"
           />
@@ -715,7 +774,11 @@ function portBannerText(port: PortScanDetail) {
               :disabled="configDraft.readOnly"
             />
           </VeyFormItem>
-          <VeyFormItem :label="t.concurrencyLimit" for="scan-concurrency">
+          <VeyFormItem
+            v-if="!singleTargetDraft"
+            :label="t.concurrencyLimit"
+            for="scan-concurrency"
+          >
             <VeyInput
               id="scan-concurrency"
               placeholder="—"
@@ -736,7 +799,10 @@ function portBannerText(port: PortScanDetail) {
           v-if="configDraft && !configDraft.readOnly"
           type="primary"
           data-ui="save-config"
-          :disabled="!configDraft.timeout || !configDraft.maxConcurrency"
+          :disabled="
+            !configDraft.timeout ||
+            (!singleTargetDraft && !configDraft.maxConcurrency)
+          "
           @click="configForm?.requestSubmit()"
           >{{ t.saveConfig }}</VeyButton
         >
@@ -751,7 +817,7 @@ function portBannerText(port: PortScanDetail) {
       :message="
         deleteTarget
           ? t.confirmDeleteMessage(
-              deleteTarget.cidr,
+              formatTarget(deleteTarget.cidr),
               new Date(deleteTarget.created_at).toLocaleString(),
             )
           : ''
@@ -1056,6 +1122,10 @@ body,
   gap: var(--vdl-space-3);
 }
 
+.config-numbers .vl-form-item:only-child {
+  grid-column: 1 / -1;
+}
+
 .config-numbers .vl-form-item {
   min-width: 0;
   margin-bottom: 0;
@@ -1247,6 +1317,43 @@ body:has([data-page="host-scanner"]) .vl-toast-container {
   display: grid;
   place-items: center;
   color: var(--vdl-text-muted);
+}
+
+.single-host-state {
+  display: grid;
+  justify-items: center;
+  gap: var(--vdl-space-2);
+}
+.single-host-state strong {
+  color: var(--vdl-text-primary);
+  font-size: 16px;
+}
+.single-host-mark {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 56px;
+  height: 56px;
+  border: 1px solid var(--vdl-border-default);
+  border-radius: var(--vdl-radius-md);
+  background: var(--vdl-bg-muted);
+  margin-bottom: var(--vdl-space-2);
+}
+.single-host-mark.is-scanning {
+  color: var(--vdl-primary);
+}
+.single-host-mark.is-scanning::after {
+  content: "";
+  position: absolute;
+  inset: 8px 5px auto;
+  height: 2px;
+  background: currentColor;
+  animation: single-host-sweep 1.1s ease-in-out infinite alternate;
+}
+@keyframes single-host-sweep {
+  to {
+    transform: translateY(36px);
+  }
 }
 .refresh-history {
   margin-left: auto;

@@ -18,8 +18,10 @@ export const enUS: typeof zhCN = {
   containerIp: "Container IP",
   fetchingEnv: "Reading container network environment...",
   scanConfig: "Scan Configuration",
-  targetCidr: "Target CIDR (IPv4)",
-  cidrPlaceholder: "e.g., 192.168.1.0/24",
+  scanTarget: "Scan target",
+  cidrPlaceholder: "IPv4 address or CIDR subnet",
+  targetHint:
+    "Enter one IPv4 address (e.g. 192.168.1.100) or a subnet (e.g. 192.168.1.0/24).",
   scanAnimation: "Scan animation",
   animationOn: "On",
   animationSystem: "System",
@@ -37,13 +39,12 @@ export const enUS: typeof zhCN = {
     "Settings applied to this window but could not be saved in the browser.",
   saveConfig: "Save settings",
   nextScan: "Next scan",
-  targetNetwork: "Target network",
   waiting: "Ready",
   completed: "Completed",
   stopped: "Stopped",
   failed: "Scan failed",
   scannedHosts: "Hosts scanned",
-  reportTarget: (cidr: string) => `Report network: ${cidr}`,
+  reportTarget: (cidr: string) => `Report target: ${cidr}`,
   remaining: (count: number) => `Remaining: ${count}`,
   scanOverview: "Scan Overview",
   progress: (scanned: number | string, total: number | string) =>
@@ -58,7 +59,7 @@ export const enUS: typeof zhCN = {
   assetReport: "Asset Discovery Report",
   itemsCount: (count: number) => `${count} Item${count === 1 ? "" : "s"}`,
   realtimeReportDesc:
-    "After configuring target network and starting the scan, alive hosts and service banners will keep updating here.",
+    "Start a scan to see live hosts and service banners here.",
   openPortsCount: (count: number) =>
     `${count} port${count === 1 ? "" : "s"} open`,
   closedPortsCount: (count: number) =>
@@ -114,7 +115,7 @@ export const enUS: typeof zhCN = {
   fetchTaskDetailFailed: "Failed to pull task details",
   parseSseError: "Failed to parse SSE data:",
   invalidCidrError:
-    "Please enter a valid IPv4 CIDR, currently supporting /24 to /32.",
+    "Enter an IPv4 address or a subnet with a /24 to /32 prefix.",
   startScanFailed: "Failed to start scan task",
   cancelScanFailed: "Failed to cancel scan task",
 };

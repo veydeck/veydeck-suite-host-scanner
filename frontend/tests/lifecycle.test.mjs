@@ -9,6 +9,9 @@ const load = createJiti(import.meta.url, {
 });
 const axios = load("axios").default;
 const { useHostScanner } = load("../src/composables/useHostScanner.ts");
+const { normalizeTarget, formatTarget, targetHosts } = load(
+  "../src/preferences/scanTarget.ts",
+);
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 /** 返回一个只包含报告展示所需字段的任务快照。 */
@@ -30,7 +33,7 @@ function report(status, offline_hosts = ["192.0.2.4"]) {
 }
 
 /** 隔离网络、时间与组件生命周期，保留真实的 Vue 响应式行为。 */
-async function mount(t, initial) {
+async function mount(t, initial, saved = null) {
   const streams = [];
   const timers = new Set();
   const savedAdapter = axios.defaults.adapter;
@@ -57,7 +60,12 @@ async function mount(t, initial) {
       timers.delete(fn);
     },
   };
-  global.localStorage = { getItem: () => null };
+  global.localStorage = {
+    getItem: () => JSON.stringify(saved),
+    setItem: (_, value) => {
+      controller.saved = JSON.parse(value);
+    },
+  };
   global.EventSource = class {
     static OPEN = 1;
     readyState = 1;
@@ -71,11 +79,14 @@ async function mount(t, initial) {
       this.onmessage({ data: JSON.stringify({ task_id: "a", ...data }) });
     }
   };
-  axios.defaults.adapter = async ({ url }) => {
+  axios.defaults.adapter = async ({ url, data: body }) => {
     let data;
     if (url === "api/runtime/network") data = { containerIp: "192.0.2.1" };
     else if (url === "api/tasks") data = [initial.task];
-    else if (url === "api/tasks/a") {
+    else if (url === "api/scan") {
+      controller.submitted = JSON.parse(body);
+      data = { taskId: "a" };
+    } else if (url === "api/tasks/a") {
       controller.calls++;
       data = await controller.detail();
     } else if (url === "api/tasks/a/cancel") data = await controller.cancel();
@@ -244,4 +255,94 @@ test("断线时同步较新的报告，迟到的快照不覆盖实时状态", as
   await tick();
   assert.equal(c.state.scanProgress.value, 50);
   assert.equal(c.state.ipStates["192.0.2.2"].status, "offline");
+});
+
+test("单 IP 和 /32 指向同一台主机，网段边界与输入校验保持一致", () => {
+  for (const ip of ["192.0.2.0", "192.0.2.73", "192.0.2.255"]) {
+    assert.equal(normalizeTarget("  " + ip + " "), ip + "/32");
+    assert.equal(formatTarget(ip + "/32"), ip);
+    assert.deepEqual(targetHosts(ip), [ip]);
+    assert.deepEqual(targetHosts(ip + "/32"), [ip]);
+  }
+  assert.deepEqual(targetHosts("192.0.2.3/31"), ["192.0.2.2", "192.0.2.3"]);
+  assert.equal(targetHosts("192.0.2.0/24").length, 254);
+  for (const input of [
+    "",
+    "192.0.2",
+    "192.0.2.01",
+    "192.0.2.256",
+    "192.0.2.1/",
+    "192.0.2.1/23",
+    "192.0.2.1/33",
+    "192.0.2.1/32/32",
+    "::1",
+  ]) {
+    assert.equal(normalizeTarget(input), null);
+    assert.deepEqual(targetHosts(input), []);
+  }
+});
+
+test("保存单 IP 时保留网段并发上限，启动沿用 /32 的请求格式", async (t) => {
+  const c = await mount(t, report("completed"));
+  const s = c.state;
+  s.openConfig();
+  s.configDraft.value.maxConcurrency = 17;
+  s.saveConfig();
+  s.openConfig();
+  s.configDraft.value.maxConcurrency = null;
+  s.configDraft.value.cidr = " 192.0.2.99 ";
+  assert.equal(s.singleTargetDraft.value, true);
+  s.saveConfig();
+  assert.equal(c.saved.cidr, "192.0.2.99/32");
+  assert.equal(c.saved.maxConcurrency, 17);
+  assert.equal(s.displayConcurrency.value, undefined);
+  assert.equal(s.singleHost.value, "192.0.2.99");
+  s.openConfig();
+  assert.equal(s.configDraft.value.cidr, "192.0.2.99");
+  s.configDraft.value.cidr = "192.0.2.0/29";
+  assert.equal(s.singleTargetDraft.value, false);
+  assert.equal(s.configDraft.value.maxConcurrency, 17);
+  s.configDraft.value = null;
+  await s.startScan();
+  assert.equal(c.submitted.cidr, "192.0.2.99/32");
+  assert.equal(s.totalHosts.value, 1);
+});
+
+test("恢复单主机配置后，打开网段历史报告使用报告自身的布局", async (t) => {
+  const c = await mount(t, report("completed"), {
+    cidr: "192.0.2.9/32",
+    maxConcurrency: 19,
+    timeout: 1,
+    scanType: "icmp",
+    ports: "",
+    animation: "off",
+  });
+  const s = c.state;
+  assert.equal(s.singleHost.value, "192.0.2.9");
+  assert.equal(s.animation.value, "off");
+  s.activeTab.value = "history";
+  await s.handleHistoryItemClick("a");
+  assert.equal(s.singleHost.value, undefined);
+  assert.equal(s.ipList.value.length, 6);
+  assert.equal(s.targetLabel.value, "192.0.2.9");
+});
+
+test("单主机历史报告默认展开，编辑下次扫描配置不会改变当前报告", async (t) => {
+  const snapshot = report("completed", []);
+  Object.assign(snapshot.task, {
+    cidr: "192.0.2.1/32",
+    total_hosts: 1,
+    scanned_hosts: 1,
+    progress: 100,
+  });
+  const { state: s } = await mount(t, snapshot);
+  s.activeTab.value = "history";
+  await s.handleHistoryItemClick("a");
+  assert.equal(s.singleHost.value, "192.0.2.1");
+  assert.equal(s.currentResults.value[0].expanded, true);
+  s.openConfig();
+  s.configDraft.value.cidr = "192.0.2.0/30";
+  s.saveConfig();
+  assert.equal(s.targetLabel.value, "192.0.2.0/30");
+  assert.equal(s.singleHost.value, "192.0.2.1");
 });
