@@ -2,6 +2,12 @@ import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
 import type { ToastItem } from "@veydeck/vue";
 import axios from "axios";
 import { t } from "@/i18n";
+import {
+  configStorageKey,
+  readConfig,
+  type ScanConfig,
+  type ScanAnimation,
+} from "@/preferences/scanConfig";
 import type {
   HostScanResult,
   HostState,
@@ -19,34 +25,45 @@ import type {
 export function useHostScanner() {
   const networkInfo = ref<NetworkInfo | null>(null);
   const isFetchingEnv = ref(true);
-  const cidr = ref("192.168.1.0/24");
-  const scanType = ref<"tcp" | "icmp">("tcp");
+  const preferences = ref<ScanConfig>({
+    cidr: "192.168.1.0/24",
+    scanType: "tcp",
+    ports: "22,80,443,3389,8080",
+    timeout: 1,
+    maxConcurrency: 32,
+  });
+  const animation = ref<ScanAnimation>("on");
   const scanTypeOptions = computed(() => [
     { value: "tcp", label: t.value.tcpModeLabel },
     { value: "icmp", label: t.value.icmpModeLabel },
   ]);
-  const ports = ref("22,80,443,3389,8080");
-  const timeout = ref(1);
-  const maxConcurrency = ref(32);
 
+  let storageKey: string | null = null;
   const initializing = ref(true);
-  // 恢复的任务快照不包含并发上限，不能把表单默认值作为实测参数展示。
-  const restoredTaskId = ref<string | null>(null);
-  const displayConcurrency = computed(() =>
-    isScanning.value &&
-    restoredTaskId.value &&
-    restoredTaskId.value === currentTaskId.value
-      ? null
-      : maxConcurrency.value,
-  );
-  const configDraft = ref<{
-    cidr: string;
-    scanType: "tcp" | "icmp";
-    ports: string;
-    timeout: number | null;
-    maxConcurrency: number | null;
-    readOnly: boolean;
-  } | null>(null);
+  // 恢复的任务缺少并发上限，只用于展示，不覆盖下一次扫描的配置。
+  const restoredTask = ref<ScanTask | null>(null);
+  const displayedConfig = computed<
+    Omit<ScanConfig, "maxConcurrency"> & { maxConcurrency: number | null }
+  >(() => {
+    const task = isScanning.value ? restoredTask.value : null;
+    if (!task) return preferences.value;
+    return {
+      cidr: task.cidr,
+      scanType: task.scan_type === "icmp" ? "icmp" : "tcp",
+      ports: task.ports,
+      timeout: task.timeout,
+      maxConcurrency: null,
+    };
+  });
+  const configDraft = ref<
+    | (Omit<ScanConfig, "timeout" | "maxConcurrency"> & {
+        timeout: number | null;
+        maxConcurrency: number | null;
+        animation: ScanAnimation;
+        readOnly: boolean;
+      })
+    | null
+  >(null);
 
   const currentTaskId = ref<string | null>(null);
   const scanProgress = ref(0);
@@ -176,26 +193,23 @@ export function useHostScanner() {
       return [];
     }
 
-    const [first = 0, second = 0, third = 0, fourth = 0] = octets;
-    const ipNumber = (first << 24) + (second << 16) + (third << 8) + fourth;
-    const hostCount = 1 << (32 - mask);
-
-    return Array.from({ length: hostCount }, (_, index) => {
-      const current = ipNumber + index;
-      return [
-        (current >>> 24) & 255,
-        (current >>> 16) & 255,
-        (current >>> 8) & 255,
-        current & 255,
-      ].join(".");
-    });
+    // 支持的前缀均不短于 /24，只需将末段对齐到子网边界。
+    // 与后端 hosts() 一致，/31 和 /32 保留全部地址。
+    const blockSize = 2 ** (32 - mask);
+    const network = Math.floor(octets[3]! / blockSize) * blockSize;
+    const excluded = mask < 31 ? 1 : 0;
+    const prefix = octets.slice(0, 3).join(".");
+    return Array.from(
+      { length: blockSize - 2 * excluded },
+      (_, index) => `${prefix}.${network + excluded + index}`,
+    );
   }
 
   /**
    * @description 根据当前 CIDR 重置主机网格为空闲状态。
    */
   function initIpGrid() {
-    const list = parseCidr(cidr.value);
+    const list = parseCidr(preferences.value.cidr);
     ipList.value = list;
     Object.keys(ipStates).forEach((ip) => delete ipStates[ip]);
     list.forEach((ip) => {
@@ -203,15 +217,26 @@ export function useHostScanner() {
     });
   }
 
+  /** 在网络环境初始化后恢复配置，损坏或不可读的记录不会阻塞窗口打开。 */
+  async function restoreConfig() {
+    try {
+      storageKey = await configStorageKey();
+      const saved = readConfig(storageKey);
+      if (saved && parseCidr(saved.config.cidr).length) {
+        preferences.value = saved.config;
+        animation.value = saved.animation;
+      }
+    } catch {
+      notifyError(t.value.configReadFailed);
+    }
+  }
+
   /** 打开时复制已应用的设置，关闭时丢弃草稿。运行中打开的窗口始终只读。 */
   function openConfig() {
     configError.value = "";
     configDraft.value = {
-      cidr: cidr.value,
-      scanType: scanType.value,
-      ports: ports.value,
-      timeout: timeout.value,
-      maxConcurrency: displayConcurrency.value,
+      ...displayedConfig.value,
+      animation: animation.value,
       readOnly: isScanning.value,
     };
   }
@@ -232,11 +257,24 @@ export function useHostScanner() {
       configError.value = t.value.invalidCidrError;
       return;
     }
-    cidr.value = target;
-    scanType.value = draft.scanType;
-    ports.value = draft.ports;
-    timeout.value = draft.timeout;
-    maxConcurrency.value = draft.maxConcurrency;
+    const config: ScanConfig = {
+      cidr: target,
+      scanType: draft.scanType,
+      ports: draft.ports,
+      timeout: draft.timeout,
+      maxConcurrency: draft.maxConcurrency,
+    };
+    preferences.value = config;
+    animation.value = draft.animation;
+    try {
+      if (!storageKey) throw new Error("缺少配置存储范围");
+      localStorage.setItem(
+        storageKey,
+        JSON.stringify({ ...config, animation: animation.value }),
+      );
+    } catch {
+      notifyError(t.value.configWriteFailed);
+    }
     if (!selectedTask.value) initIpGrid();
     configDraft.value = null;
   }
@@ -254,8 +292,7 @@ export function useHostScanner() {
       networkInfo.value = data;
       const parts = data.containerIp.split(".");
       if (!retry && data.containerIp !== "127.0.0.1" && parts.length === 4) {
-        cidr.value = `${parts[0]}.${parts[1]}.${parts[2]}.0/24`;
-        initIpGrid();
+        preferences.value.cidr = `${parts[0]}.${parts[1]}.${parts[2]}.0/24`;
       }
     } catch {
       notifyError(t.value.fetchEnvFailed);
@@ -364,17 +401,13 @@ export function useHostScanner() {
   }
 
   function applyRunningTaskSnapshot(task: ScanTask) {
-    cidr.value = task.cidr;
-    scanType.value = task.scan_type === "icmp" ? "icmp" : "tcp";
-    ports.value = task.ports;
-    timeout.value = task.timeout;
+    restoredTask.value = task;
     currentTaskId.value = task.id;
     selectedTask.value = task;
     scanProgress.value = task.progress;
     scannedHosts.value = task.scanned_hosts;
     totalHosts.value = task.total_hosts;
     currentHost.value = "";
-    restoredTaskId.value = task.id;
     isScanning.value = true;
     isCanceling.value = false;
     configError.value = "";
@@ -421,6 +454,7 @@ export function useHostScanner() {
     await fetchTaskDetail(taskId);
     await fetchTasksList();
     isScanning.value = false;
+    restoredTask.value = null;
     isCanceling.value = false;
     currentTaskId.value = null;
   }
@@ -517,7 +551,7 @@ export function useHostScanner() {
    */
   async function startScan() {
     if (isScanning.value) return;
-    const hosts = parseCidr(cidr.value);
+    const hosts = parseCidr(preferences.value.cidr);
     if (hosts.length === 0) {
       openConfig();
       configError.value = t.value.invalidCidrError;
@@ -543,11 +577,7 @@ export function useHostScanner() {
 
     try {
       const { data } = await axios.post<{ taskId: string }>(`${apiBase}/scan`, {
-        cidr: cidr.value,
-        scanType: scanType.value,
-        ports: ports.value,
-        timeout: timeout.value,
-        maxConcurrency: maxConcurrency.value,
+        ...preferences.value,
       });
       currentTaskId.value = data.taskId;
       connectSse(data.taskId);
@@ -693,7 +723,7 @@ export function useHostScanner() {
   onMounted(() => {
     void (async () => {
       await fetchNetworkEnv();
-      const tasks = await fetchTasksList();
+      const [tasks] = await Promise.all([fetchTasksList(), restoreConfig()]);
       initIpGrid();
       await restoreRunningTask(tasks);
       initializing.value = false;
@@ -711,10 +741,11 @@ export function useHostScanner() {
   return {
     networkInfo,
     isFetchingEnv,
-    cidr,
-    scanType,
+    cidr: computed(() => displayedConfig.value.cidr),
+    scanType: computed(() => displayedConfig.value.scanType),
     scanTypeOptions,
-    displayConcurrency,
+    animation,
+    displayConcurrency: computed(() => displayedConfig.value.maxConcurrency),
     initializing,
     currentTaskId,
     configDraft,

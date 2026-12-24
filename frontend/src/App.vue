@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from "vue";
+import { computed, nextTick, onUnmounted, ref } from "vue";
 import {
   VeyToast,
   VeyButton,
@@ -24,6 +24,7 @@ const {
   cidr,
   scanType,
   scanTypeOptions,
+  animation,
   initializing,
   currentTaskId,
   configDraft,
@@ -61,6 +62,29 @@ const {
   handleHistoryItemClick,
 } = useHostScanner();
 
+const animationOptions = computed(() => [
+  { value: "on", label: t.value.animationOn },
+  { value: "system", label: t.value.animationSystem },
+  { value: "off", label: t.value.animationOff },
+]);
+const motionMedia = window.matchMedia("(prefers-reduced-motion: reduce)");
+const reducedMotion = ref(motionMedia.matches);
+const animateScan = computed(
+  () =>
+    isScanning.value &&
+    (animation.value === "on" ||
+      (animation.value === "system" && !reducedMotion.value)),
+);
+
+/** 远程桌面切换系统偏好时，仅“跟随系统”模式随之改变。 */
+function syncMotionPreference(event: MediaQueryListEvent) {
+  reducedMotion.value = event.matches;
+}
+motionMedia.addEventListener("change", syncMotionPreference);
+onUnmounted(() =>
+  motionMedia.removeEventListener("change", syncMotionPreference),
+);
+
 const configForm = ref<HTMLFormElement>();
 // 历史报告使用自己的进度，避免沿用上一次实时任务的数据。
 const progress = computed(() =>
@@ -92,10 +116,40 @@ const taskStatus = computed(() => {
   }
 });
 
-const activeWorkspacePanel = ref<"hosts" | "report">("hosts");
+type WorkspacePanel = "hosts" | "report";
+const workspaceMedia = window.matchMedia(
+  "(min-width: 1000px) and (min-height: 700px)",
+);
+const wideWorkspace = ref(workspaceMedia.matches);
+const activePanel = ref<WorkspacePanel>("hosts");
+const showBoth = ref(true);
+const splitView = computed(() => wideWorkspace.value && showBoth.value);
+const hostsVisible = computed(
+  () => splitView.value || activePanel.value === "hosts",
+);
+const reportVisible = computed(
+  () => splitView.value || activePanel.value === "report",
+);
 
-function toggleWorkspacePanel(panel: "hosts" | "report") {
-  activeWorkspacePanel.value = panel;
+/** 缩小时保留最近操作的面板，放大后恢复原来的展开方式。 */
+function syncWorkspaceSize(event: MediaQueryListEvent) {
+  wideWorkspace.value = event.matches;
+}
+workspaceMedia.addEventListener("change", syncWorkspaceSize);
+onUnmounted(() =>
+  workspaceMedia.removeEventListener("change", syncWorkspaceSize),
+);
+
+/** 同时展开时可折叠任一面板，始终保留至少一个可见的内容区。 */
+function toggleWorkspacePanel(panel: WorkspacePanel) {
+  if (splitView.value) {
+    activePanel.value = panel === "hosts" ? "report" : "hosts";
+    showBoth.value = false;
+  } else {
+    if (wideWorkspace.value && activePanel.value !== panel)
+      showBoth.value = true;
+    activePanel.value = panel;
+  }
 }
 
 const deleteTarget = ref<ScanTask | null>(null);
@@ -121,13 +175,14 @@ async function highlightHost(ip: string) {
   const result = currentResults.value.find((item) => item.host === ip);
   if (!result) return;
   result.expanded = true;
-  activeWorkspacePanel.value = "report";
+  if (wideWorkspace.value && !reportVisible.value) showBoth.value = true;
+  activePanel.value = "report";
   await nextTick();
   const summary = document
     .getElementById("host-" + ip)
     ?.querySelector<HTMLButtonElement>(".card-summary");
   summary?.focus({ preventScroll: true });
-  summary?.scrollIntoView({ block: "nearest" });
+  summary?.scrollIntoView({ block: "start" });
 }
 
 function portCount(host: HostScanResult, status: PortScanDetail["status"]) {
@@ -151,7 +206,9 @@ function portBannerText(port: PortScanDetail) {
     <div class="app-header" data-ui="toolbar">
       <div class="header-logo">
         <div class="header-mark" :class="{ 'is-active': isScanning }">
-          <VeyIcon name="host-scanning" :size="28" />
+          <span class="header-icon" :class="{ animated: animateScan }"
+            ><VeyIcon name="host-scanning" :size="28"
+          /></span>
         </div>
         <div class="logo-title">
           <h1>{{ t.title }}</h1>
@@ -330,13 +387,20 @@ function portBannerText(port: PortScanDetail) {
       <div class="body-right" data-ui="scan-workspace">
         <VeyTabs v-model="activeTab" :tabs="scanTabs" />
 
-        <div class="tab-content" v-if="activeTab === 'realtime'">
+        <div
+          class="tab-content"
+          v-if="activeTab === 'realtime'"
+          data-ui="realtime-panels"
+        >
           <HostGridPanel
             :ip-list="ipList"
             :ip-states="ipStates"
             :results="currentResults"
             :interactive="isScanning || Boolean(selectedTask)"
-            :collapsed="activeWorkspacePanel !== 'hosts'"
+            :collapsed="!hostsVisible"
+            :split="splitView"
+            :animated="animateScan"
+            @focus-grid="activePanel = 'hosts'"
             @select="highlightHost"
             @toggle="toggleWorkspacePanel('hosts')"
           />
@@ -344,12 +408,14 @@ function portBannerText(port: PortScanDetail) {
           <!-- 报告结果指纹列表 -->
           <section
             class="panel results-panel"
-            :class="{ collapsed: activeWorkspacePanel !== 'report' }"
+            data-ui="asset-report"
+            :class="{ collapsed: !reportVisible }"
           >
             <button
               type="button"
               class="panel-header panel-toggle"
-              :aria-expanded="activeWorkspacePanel === 'report'"
+              data-slot="header"
+              :aria-expanded="reportVisible"
               @click="toggleWorkspacePanel('report')"
             >
               <VeyIcon class="panel-chevron" name="chevron-down" :size="16" />
@@ -360,10 +426,11 @@ function portBannerText(port: PortScanDetail) {
               }}</span>
             </button>
             <div
-              v-if="activeWorkspacePanel === 'report'"
+              v-show="reportVisible"
               class="panel-body report-scroll"
               :class="{ 'empty-state': !currentResults.length }"
               data-ui="report-list"
+              @focusin="activePanel = 'report'"
             >
               <VeyEmpty
                 v-if="currentResults.length === 0"
@@ -547,6 +614,7 @@ function portBannerText(port: PortScanDetail) {
     <VeyDialog
       :visible="!!configDraft"
       data-ui="scan-config-dialog"
+      :close-on-click-overlay="false"
       :title="t.scanConfig"
       width="520px"
       :close-label="t.close"
@@ -574,15 +642,26 @@ function portBannerText(port: PortScanDetail) {
             @update:model-value="configError = ''"
           />
         </VeyFormItem>
-        <VeyFormItem :label="t.scanMode" for="scan-mode">
-          <VeySelect
-            id="scan-mode"
-            v-model="configDraft.scanType"
-            :options="scanTypeOptions"
-            :aria-label="t.scanMode"
-            :disabled="configDraft.readOnly"
-          />
-        </VeyFormItem>
+        <div class="config-selects">
+          <VeyFormItem :label="t.scanMode" for="scan-mode">
+            <VeySelect
+              id="scan-mode"
+              v-model="configDraft.scanType"
+              :options="scanTypeOptions"
+              :aria-label="t.scanMode"
+              :disabled="configDraft.readOnly"
+            />
+          </VeyFormItem>
+          <VeyFormItem :label="t.scanAnimation" for="scan-animation">
+            <VeySelect
+              id="scan-animation"
+              v-model="configDraft.animation"
+              :options="animationOptions"
+              :aria-label="t.scanAnimation"
+              :disabled="configDraft.readOnly"
+            />
+          </VeyFormItem>
+        </div>
         <VeyFormItem
           v-if="configDraft.scanType === 'tcp'"
           :label="t.portsLabel"
@@ -739,7 +818,11 @@ body,
   color: var(--vdl-info);
 }
 
-.header-mark.is-active .vl-icon {
+.header-icon {
+  display: grid;
+}
+
+.header-icon.animated {
   animation: header-scan-pulse 1s ease-in-out infinite alternate;
 }
 
@@ -922,6 +1005,22 @@ body,
   box-sizing: border-box;
 }
 
+.config-selects {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 140px;
+  gap: var(--vdl-space-3);
+}
+
+.config-selects .vl-form-item {
+  min-width: 0;
+}
+
+@media (max-width: 500px) {
+  .config-selects {
+    display: block;
+  }
+}
+
 .config-numbers {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1094,6 +1193,10 @@ body,
   overflow: hidden;
 }
 
+.results-panel .panel-header {
+  flex-shrink: 0;
+}
+
 .results-panel.collapsed {
   flex: 0 0 auto;
 }
@@ -1225,7 +1328,7 @@ body:has([data-page="host-scanner"]) .vl-toast-container {
 }
 
 .summary-right {
-  flex: 1;
+  flex: 1 1 160px;
   min-width: 0;
   color: var(--vdl-text-muted);
   font-size: 11px;
@@ -1247,6 +1350,10 @@ body:has([data-page="host-scanner"]) .vl-toast-container {
   color: var(--vdl-text-muted);
   margin-bottom: var(--vdl-space-3);
   text-transform: uppercase;
+}
+
+.ports-table-wrapper {
+  overflow-x: auto;
 }
 
 .ports-table {
@@ -1460,7 +1567,8 @@ body:has([data-page="host-scanner"]) .vl-toast-container {
     gap: var(--vdl-space-1);
   }
 
-  .scan-config-form > .vl-form-item {
+  .scan-config-form > .vl-form-item,
+  .config-selects .vl-form-item {
     margin-bottom: var(--vdl-space-2);
   }
 }

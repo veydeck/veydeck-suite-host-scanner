@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, shallowRef, watchPostEffect } from "vue";
 import { VeyIcon } from "@veydeck/vue";
 import type {
   HostScanResult,
@@ -14,11 +14,14 @@ const props = defineProps<{
   results: HostScanResult[];
   interactive: boolean;
   collapsed?: boolean;
+  split?: boolean;
+  animated: boolean;
 }>();
 
 const emit = defineEmits<{
   select: [ip: string];
   toggle: [];
+  focusGrid: [];
 }>();
 
 const hostStateVisuals = computed<
@@ -56,14 +59,17 @@ const hostStateVisualMap = computed(
 
 const focusedIndex = ref(0);
 
-/** 网格只占一个 Tab 停靠点，方向键按每行 16 列移动。 */
+/** 网格只占一个 Tab 停靠点，纵向导航使用浏览器实际排出的列数。 */
 function moveFocus(event: KeyboardEvent, index: number) {
+  const grid = (event.currentTarget as HTMLElement).parentElement;
+  if (!grid) return;
+  const columns = getComputedStyle(grid).gridTemplateColumns.split(" ").length;
   const last = props.ipList.length - 1;
   const targets: Record<string, number> = {
     ArrowLeft: index - 1,
     ArrowRight: index + 1,
-    ArrowUp: index - 16,
-    ArrowDown: index + 16,
+    ArrowUp: index - columns,
+    ArrowDown: index + columns,
     Home: 0,
     End: last,
   };
@@ -71,24 +77,33 @@ function moveFocus(event: KeyboardEvent, index: number) {
   if (target === undefined) return;
   event.preventDefault();
   if (target < 0 || target > last) return;
-  const cell = (
-    event.currentTarget as HTMLElement
-  ).parentElement?.children.item(target);
+  const cell = grid.children.item(target);
   if (cell instanceof HTMLButtonElement) cell.focus();
 }
 
-const hoveredIp = ref<string | null>(null);
+const anchor = shallowRef<HTMLButtonElement | null>(null);
+
+/** 鼠标和键盘共用当前卡片，切换焦点时提示位置与内容同步更新。 */
+function showDetails(event: Event) {
+  if (event.currentTarget instanceof HTMLButtonElement)
+    anchor.value = event.currentTarget;
+}
+
+const tooltip = ref<HTMLElement | null>(null);
+const gridScroll = ref<HTMLElement | null>(null);
 const hoveredIpDetails = computed(() => {
-  if (!hoveredIp.value || !props.interactive) return null;
-  const state = props.ipStates[hoveredIp.value];
-  const result = props.results.find((item) => item.host === hoveredIp.value);
+  const ip = anchor.value?.dataset.ip;
+  if (!ip || !props.interactive || props.collapsed || !props.ipStates[ip])
+    return null;
+  const state = props.ipStates[ip];
+  const result = props.results.find((item) => item.host === ip);
   return {
-    ip: hoveredIp.value,
-    status: state?.status ?? "offline",
-    ports: state?.ports ?? [],
+    ip,
+    status: state.status,
+    ports: state.ports ?? [],
     detail:
       result?.detail ||
-      (state?.status === "offline" ? t.value.unresponsive : ""),
+      (state.status === "offline" ? t.value.unresponsive : ""),
   };
 });
 
@@ -99,22 +114,56 @@ function getHostVisual(status?: HostVisualState) {
   return hostStateVisualMap.value[status ?? "pending"];
 }
 
-/**
- * @description 首行主机悬浮提示改向下展开，避免被面板顶部裁切。
- */
-function isTooltipBelow(index: number) {
-  return index < 16;
-}
+/** 根据当前可视区域定位提示，滚动、换列和内容变更后重新检查边界。 */
+watchPostEffect((onCleanup) => {
+  const tip = tooltip.value;
+  const viewport = gridScroll.value;
+  const cell = anchor.value;
+  if (!tip || !cell || !viewport) return;
 
-function tooltipColumnClass(index: number) {
-  if (index % 16 === 0) return "is-tooltip-left";
-  if (index % 16 === 15) return "is-tooltip-right";
-  return "";
-}
+  /** 提示浮在滚动容器之外，卡片离开可视区域时随之隐藏。 */
+  const position = () => {
+    const rect = cell.getBoundingClientRect();
+    const bounds = viewport.getBoundingClientRect();
+    const hidden =
+      rect.bottom <= bounds.top ||
+      rect.top >= bounds.bottom ||
+      rect.bottom <= 0 ||
+      rect.top >= window.innerHeight;
+    tip.hidden = hidden;
+    if (hidden) return;
+    const gap = 8;
+    const left = rect.left + (rect.width - tip.offsetWidth) / 2;
+    const above = rect.top - tip.offsetHeight - gap;
+    const top =
+      above >= Math.max(bounds.top, gap) ||
+      rect.bottom + tip.offsetHeight + gap > window.innerHeight
+        ? above
+        : rect.bottom + gap;
+    tip.style.left =
+      Math.max(gap, Math.min(left, window.innerWidth - tip.offsetWidth - gap)) +
+      "px";
+    tip.style.top = Math.max(gap, top) + "px";
+  };
+
+  const observer = new ResizeObserver(position);
+  observer.observe(viewport);
+  observer.observe(tip);
+  position();
+  window.addEventListener("scroll", position, true);
+  onCleanup(() => {
+    observer.disconnect();
+    window.removeEventListener("scroll", position, true);
+  });
+});
 </script>
 
 <template>
-  <section class="host-grid-panel" :class="{ collapsed }" data-ui="host-grid">
+  <section
+    class="host-grid-panel"
+    :class="{ collapsed, split, animated }"
+    data-ui="host-grid"
+  >
     <button
       type="button"
       class="host-grid-toolbar"
@@ -143,7 +192,13 @@ function tooltipColumnClass(index: number) {
       </div>
     </button>
 
-    <div v-if="!collapsed" class="host-grid-scroll" data-slot="content">
+    <div
+      v-show="!collapsed"
+      ref="gridScroll"
+      @focusin="emit('focusGrid')"
+      class="host-grid-scroll"
+      data-slot="content"
+    >
       <div class="host-grid">
         <button
           v-for="(ip, index) in ipList"
@@ -157,47 +212,57 @@ function tooltipColumnClass(index: number) {
               : -1
           "
           @keydown="moveFocus($event, index)"
-          :class="[
-            ipStates[ip]?.status ?? 'pending',
-            { 'is-tooltip-below': isTooltipBelow(index) },
-            tooltipColumnClass(index),
-          ]"
+          :class="ipStates[ip]?.status ?? 'pending'"
+          :style="
+            ipStates[ip]?.status === 'scanning'
+              ? { '--scan-delay': '-' + ((index * 317) % 1800) + 'ms' }
+              : undefined
+          "
+          data-ui="host-cell"
+          :data-ip="ip"
+          @keydown.esc="anchor = null"
           :aria-label="`${ip} ${getHostVisual(ipStates[ip]?.status).label}`"
-          @mouseenter="hoveredIp = ip"
-          @mouseleave="hoveredIp = null"
+          @mouseenter="showDetails"
+          @mouseleave="anchor = null"
           @focus="
             focusedIndex = index;
-            hoveredIp = ip;
+            showDetails($event);
           "
-          @blur="hoveredIp = null"
+          @blur="anchor = null"
           @click="emit('select', ip)"
         >
-          <VeyIcon
-            class="host-grid-cell-icon"
-            :name="getHostVisual(ipStates[ip]?.status).icon"
-            :size="16"
-          />
-          <span
-            v-if="hoveredIp === ip && hoveredIpDetails"
-            class="host-grid-tooltip"
-          >
-            <span class="tooltip-ip">{{ hoveredIpDetails.ip }}</span>
-            <span class="tooltip-status">
-              {{ getHostVisual(hoveredIpDetails.status).label }}
-            </span>
-            <span v-if="hoveredIpDetails.detail" class="tooltip-detail">
-              {{ hoveredIpDetails.detail }}
-            </span>
-            <span
-              v-if="hoveredIpDetails.ports.length > 0"
-              class="tooltip-ports"
-            >
-              {{ t.portListHover(hoveredIpDetails.ports.join(", ")) }}
-            </span>
+          <span class="host-octet" data-slot="ip-suffix">{{
+            ip.slice(ip.lastIndexOf(".") + 1)
+          }}</span>
+          <span class="host-grid-cell-icon">
+            <VeyIcon
+              :name="getHostVisual(ipStates[ip]?.status).icon"
+              :size="16"
+            />
           </span>
         </button>
       </div>
     </div>
+    <Teleport to="body">
+      <span
+        v-if="hoveredIpDetails"
+        ref="tooltip"
+        role="tooltip"
+        class="host-grid-tooltip"
+        data-ui="host-tooltip"
+      >
+        <span class="tooltip-ip">{{ hoveredIpDetails.ip }}</span>
+        <span class="tooltip-status">
+          {{ getHostVisual(hoveredIpDetails.status).label }}
+        </span>
+        <span v-if="hoveredIpDetails.detail" class="tooltip-detail">
+          {{ hoveredIpDetails.detail }}
+        </span>
+        <span v-if="hoveredIpDetails.ports.length > 0" class="tooltip-ports">
+          {{ t.portListHover(hoveredIpDetails.ports.join(", ")) }}
+        </span>
+      </span>
+    </Teleport>
   </section>
 </template>
 
@@ -214,6 +279,16 @@ function tooltipColumnClass(index: number) {
   overflow: hidden;
 }
 
+/* 网格按实际行数占高，给下方报告保留标题和可滚动的详情区。 */
+.host-grid-panel.split {
+  flex: 0 1 auto;
+  max-height: min(70%, calc(100% - 204px));
+}
+
+.host-grid-panel.split .host-grid-scroll {
+  flex-basis: auto;
+}
+
 .host-grid-panel.collapsed {
   flex: 0 0 auto;
 }
@@ -221,6 +296,7 @@ function tooltipColumnClass(index: number) {
 .host-grid-toolbar {
   width: 100%;
   min-height: 44px;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -337,18 +413,21 @@ function tooltipColumnClass(index: number) {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: var(--vdl-space-4);
+  overscroll-behavior: contain;
+  padding: var(--vdl-space-3);
 }
 
 .host-grid {
   display: grid;
-  grid-template-columns: repeat(16, minmax(18px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(40px, 1fr));
+  grid-auto-rows: 40px;
   gap: 4px;
-  min-width: 420px;
 }
 
 .host-grid-cell {
-  aspect-ratio: 1;
+  max-width: 48px;
+  align-content: center;
+  gap: 2px;
   min-width: 0;
   display: grid;
   place-items: center;
@@ -360,7 +439,6 @@ function tooltipColumnClass(index: number) {
   color: var(--vdl-text-muted);
   cursor: pointer;
   transition:
-    transform 0.18s ease,
     border-color 0.18s ease,
     background-color 0.18s ease,
     box-shadow 0.18s ease;
@@ -372,7 +450,6 @@ function tooltipColumnClass(index: number) {
 .host-grid-cell:enabled:hover,
 .host-grid-cell:focus-visible {
   z-index: 10;
-  transform: scale(1.16);
   outline: 2px solid var(--vdl-primary);
   box-shadow: var(--vdl-shadow-panel);
 }
@@ -386,11 +463,45 @@ function tooltipColumnClass(index: number) {
   color: var(--vdl-info);
   background: var(--vdl-info-soft);
   border-color: var(--vdl-info);
-  animation: host-cell-scanning 0.9s ease-in-out infinite alternate;
 }
 
-.host-grid-cell.scanning .host-grid-cell-icon {
-  animation: host-scanning-pulse 0.9s ease-in-out infinite alternate;
+/* 每张活动卡片独立扫线，负延迟让同时进入扫描的卡片从不同位置开始。 */
+.animated .host-grid-cell.scanning {
+  animation: host-border-pulse 900ms ease-in-out var(--scan-delay) infinite
+    alternate;
+}
+
+.animated .host-grid-cell.scanning::after {
+  content: "";
+  position: absolute;
+  z-index: 1;
+  inset: 2px 3px auto;
+  height: 2px;
+  border-radius: var(--vdl-radius-xs);
+  background: var(--vdl-primary);
+  opacity: 0.6;
+  pointer-events: none;
+  animation: host-sweep 900ms ease-in-out var(--scan-delay) infinite alternate;
+}
+
+.animated .host-grid-cell.scanning .host-grid-cell-icon {
+  animation: host-scanning-pulse 900ms ease-in-out var(--scan-delay) infinite
+    alternate;
+}
+
+@keyframes host-sweep {
+  to {
+    transform: translateY(32px);
+  }
+}
+
+@keyframes host-border-pulse {
+  from {
+    border-color: var(--vdl-border-brand);
+  }
+  to {
+    border-color: var(--vdl-primary);
+  }
 }
 
 .host-grid-cell.alive-no-port {
@@ -419,21 +530,28 @@ function tooltipColumnClass(index: number) {
   border-style: dashed;
 }
 
+.host-octet {
+  font: 600 11px/13px var(--vdl-font-mono);
+}
+
 .host-grid-cell-icon {
-  width: min(68%, 16px);
-  height: min(68%, 16px);
+  display: grid;
+  width: 16px;
+  height: 16px;
 }
 
 .host-grid-tooltip {
-  position: absolute;
-  left: 50%;
-  bottom: calc(100% + 8px);
-  width: 208px;
+  position: fixed;
+  box-sizing: border-box;
+  width: min(232px, calc(100vw - 16px));
+  max-height: calc(50vh - 36px);
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-family: var(--vdl-font-family);
   display: flex;
   flex-direction: column;
   gap: var(--vdl-space-1);
   padding: var(--vdl-space-2) var(--vdl-space-3);
-  transform: translateX(-50%);
   border: 1px solid var(--vdl-border-default);
   border-radius: var(--vdl-radius-sm);
   background: var(--vdl-bg-panel);
@@ -443,23 +561,18 @@ function tooltipColumnClass(index: number) {
   line-height: 1.45;
   text-align: left;
   pointer-events: none;
-  z-index: 100;
+  z-index: var(--vdl-z-index-popover);
 }
 
-.host-grid-cell.is-tooltip-below .host-grid-tooltip {
-  top: calc(100% + 8px);
-  bottom: auto;
+.host-grid-tooltip[hidden] {
+  display: none;
 }
 
-.host-grid-cell.is-tooltip-left .host-grid-tooltip {
-  left: 0;
-  transform: none;
-}
-
-.host-grid-cell.is-tooltip-right .host-grid-tooltip {
-  right: 0;
-  left: auto;
-  transform: none;
+.tooltip-detail {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .tooltip-ip {
@@ -486,17 +599,6 @@ function tooltipColumnClass(index: number) {
   to {
     opacity: 1;
     transform: scale(1);
-  }
-}
-
-@keyframes host-cell-scanning {
-  from {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--vdl-info) 20%, transparent);
-    transform: scale(0.94);
-  }
-  to {
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--vdl-info) 26%, transparent);
-    transform: scale(1.03);
   }
 }
 
