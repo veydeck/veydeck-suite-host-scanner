@@ -8,7 +8,7 @@ on:
       version:
         description: Suite image version
         required: true
-        default: 0.1.0-alpha.2
+        default: 0.1.0-alpha.3
         type: string
 
 permissions:

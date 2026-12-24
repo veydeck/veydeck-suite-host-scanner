@@ -1,4 +1,10 @@
 export const zhCN = {
+  retry: "重试",
+  refresh: "刷新",
+  loading: "正在加载…",
+  close: "关闭",
+  errorTitle: "操作失败",
+  retryEnvironment: "重试环境读取",
   deleteTaskFailed: "删除任务失败",
   hostIcmpOnlyNotice:
     "该主机目前仅响应了 ICMP Ping 探测，未发现可展示的 TCP 服务指纹。",
@@ -52,11 +58,11 @@ export const zhCN = {
   scanMethod: (method: string) => `方式: ${method}`,
   scanPorts: (ports: string) => `端口: ${ports}`,
   scanTime: (time: string) => `扫描时间: ${time}`,
-  foundAliveHosts: (count: number | string) =>
-    `发现 <strong>${count}</strong> 台存活主机`,
+  foundAliveHosts: (count: number | string) => `发现 ${count} 台存活主机`,
   delete: "删除",
   confirmDelete: "确认删除",
-  confirmDeleteMessage: "确定要删除这条扫描任务及其报告吗？删除后将无法恢复。",
+  confirmDeleteMessage: (name: string, time: string) =>
+    "确定删除 " + name + "（" + time + "）的任务及报告吗？删除后无法恢复。",
   cancel: "取消",
 
   // HostGridPanel.vue
@@ -74,9 +80,9 @@ export const zhCN = {
   tcpModeLabel: "TCP 端口扫描与指纹识别",
   icmpModeLabel: "ICMP Ping 存活探测",
   tabRealtime: "实时扫描与主机状态",
-  fetchEnvFailed: "获取网络环境失败:",
-  fetchTasksFailed: "获取任务列表失败:",
-  fetchTaskDetailFailed: "拉取任务详情失败:",
+  fetchEnvFailed: "获取网络环境失败",
+  fetchTasksFailed: "获取任务列表失败",
+  fetchTaskDetailFailed: "拉取任务详情失败",
   parseSseError: "解析 SSE 数据错误:",
   invalidCidrError: "请输入有效的 IPv4 CIDR，当前支持 /24 至 /32。",
   readyToScan: "准备扫描",

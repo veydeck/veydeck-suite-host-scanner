@@ -1,11 +1,9 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from "vue";
+import { nextTick, ref } from "vue";
 import {
-  VeyAlert,
+  VeyToast,
   VeyButton,
   VeyEmpty,
-  VeyGlassProvider,
-  VeyGlassSurface,
   VeyIcon,
   VeyInput,
   VeySelect,
@@ -16,8 +14,7 @@ import {
 import HostGridPanel from "@/components/HostGridPanel.vue";
 import { useHostScanner } from "@/composables/useHostScanner";
 import { t } from "@/i18n";
-import { suiteBridge } from "@/suite-bridge";
-import type { HostScanResult, PortScanDetail } from "@/types/scanner";
+import type { HostScanResult, ScanTask, PortScanDetail } from "@/types/scanner";
 
 const {
   networkInfo,
@@ -48,50 +45,53 @@ const {
   startScan,
   cancelScan,
   deleteTask,
-  highlightHost,
+  toasts,
+  closeToast,
+  notifyError,
+  loadingHistory,
+  historyFailed,
+  openingTask,
+  fetchNetworkEnv,
+  fetchTasksList,
   handleHistoryItemClick,
 } = useHostScanner();
 
 const activeWorkspacePanel = ref<"hosts" | "report">("hosts");
 
-/** 主控下发的材质偏好；独立运行及旧载荷默认开启。 */
-const glassEnabled = ref(suiteBridge.getThemeSnapshot().glassEnabled);
-const unsubscribeTheme = suiteBridge.subscribeTheme((theme) => {
-  glassEnabled.value = theme.glassEnabled;
-});
-
-onBeforeUnmount(unsubscribeTheme);
-
 function toggleWorkspacePanel(panel: "hosts" | "report") {
   activeWorkspacePanel.value = panel;
 }
 
-const deleteTaskId = ref<string | null>(null);
-const deleteModalVisible = ref(false);
+const deleteTarget = ref<ScanTask | null>(null);
+const deleting = ref("");
 
-function showDeleteConfirm(taskId: string, event: Event) {
-  event.stopPropagation();
-  deleteTaskId.value = taskId;
-  deleteModalVisible.value = true;
-}
-
+/** 固定确认时的报告，防止刷新后误删其他记录。 */
 async function handleConfirmDelete() {
-  if (!deleteTaskId.value) return;
+  const task = deleteTarget.value;
+  if (!task || deleting.value) return;
+  deleteTarget.value = null;
+  deleting.value = task.id;
   try {
-    await deleteTask(deleteTaskId.value);
-  } catch (error: unknown) {
-    window.alert(
-      error instanceof Error ? error.message : t.value.deleteTaskFailed,
-    );
+    await deleteTask(task.id);
+  } catch {
+    notifyError(t.value.deleteTaskFailed);
   } finally {
-    deleteModalVisible.value = false;
-    deleteTaskId.value = null;
+    deleting.value = "";
   }
 }
 
-function handleCancelDelete() {
-  deleteModalVisible.value = false;
-  deleteTaskId.value = null;
+/** 先挂载报告面板，再将键盘焦点移到对应的报告摘要。 */
+async function highlightHost(ip: string) {
+  const result = currentResults.value.find((item) => item.host === ip);
+  if (!result) return;
+  result.expanded = true;
+  activeWorkspacePanel.value = "report";
+  await nextTick();
+  const summary = document
+    .getElementById("host-" + ip)
+    ?.querySelector<HTMLButtonElement>(".card-summary");
+  summary?.focus({ preventScroll: true });
+  summary?.scrollIntoView({ block: "nearest" });
 }
 
 function portCount(host: HostScanResult, status: PortScanDetail["status"]) {
@@ -111,409 +111,477 @@ function portBannerText(port: PortScanDetail) {
 </script>
 
 <template>
-  <VeyGlassProvider :glass="glassEnabled">
-    <div class="host-scanner" data-page="host-scanner">
-      <div class="app-header" data-ui="toolbar">
-        <div class="header-logo">
-          <div class="header-mark" :class="{ 'is-active': isScanning }">
-            <VeyIcon name="host-scanning" :size="28" />
-          </div>
-          <div class="logo-title">
-            <h1>{{ t.title }}</h1>
-            <p>{{ t.subtitle }}</p>
-          </div>
+  <div class="host-scanner" data-page="host-scanner">
+    <div class="app-header" data-ui="toolbar">
+      <div class="header-logo">
+        <div class="header-mark" :class="{ 'is-active': isScanning }">
+          <VeyIcon name="host-scanning" :size="28" />
         </div>
-
-        <div class="env-badges" v-if="networkInfo">
-          <VeyTag type="default">
-            <span class="badge-label">{{ t.network }}</span>
-            <span class="badge-val">{{ networkInfo.networkMode }}</span>
-          </VeyTag>
-          <VeyTag :type="networkInfo.capNetRaw ? 'success' : 'danger'">
-            <span class="badge-label">ICMP</span>
-            <span class="badge-val">{{
-              networkInfo.capNetRaw ? t.available : t.limited
-            }}</span>
-          </VeyTag>
-          <VeyTag type="primary">
-            <span class="badge-label">{{ t.containerIp }}</span>
-            <span class="badge-val">{{ networkInfo.containerIp }}</span>
-          </VeyTag>
-        </div>
-        <div v-else-if="isFetchingEnv" class="env-loading">
-          {{ t.fetchingEnv }}
+        <div class="logo-title">
+          <h1>{{ t.title }}</h1>
+          <p>{{ t.subtitle }}</p>
         </div>
       </div>
 
-      <div class="app-body" data-slot="content">
-        <div class="body-left" data-ui="scan-control">
-          <!-- 配置面板 -->
-          <VeyGlassSurface class="panel config-panel">
-            <div class="panel-header">
-              <VeyIcon name="settings" :size="16" />
-              <span>{{ t.scanConfig }}</span>
+      <div class="env-badges" v-if="networkInfo">
+        <VeyTag type="default">
+          <span class="badge-label">{{ t.network }}</span>
+          <span class="badge-val">{{ networkInfo.networkMode }}</span>
+        </VeyTag>
+        <VeyTag :type="networkInfo.capNetRaw ? 'success' : 'danger'">
+          <span class="badge-label">ICMP</span>
+          <span class="badge-val">{{
+            networkInfo.capNetRaw ? t.available : t.limited
+          }}</span>
+        </VeyTag>
+        <VeyTag type="primary">
+          <span class="badge-label">{{ t.containerIp }}</span>
+          <span class="badge-val">{{ networkInfo.containerIp }}</span>
+        </VeyTag>
+      </div>
+      <div v-else-if="isFetchingEnv" class="env-loading">
+        {{ t.fetchingEnv }}
+      </div>
+      <VeyButton
+        v-else
+        data-ui="retry-environment"
+        size="small"
+        @click="fetchNetworkEnv(true)"
+        >{{ t.retryEnvironment }}</VeyButton
+      >
+    </div>
+
+    <div class="app-body" data-slot="content">
+      <div class="body-left" data-ui="scan-control">
+        <!-- 配置面板 -->
+        <section class="panel config-panel">
+          <div class="panel-header">
+            <VeyIcon name="settings" :size="16" />
+            <span>{{ t.scanConfig }}</span>
+          </div>
+          <div class="panel-body">
+            <div class="form-group">
+              <label for="scan-cidr">{{ t.targetCidr }}</label>
+              <VeyInput
+                id="scan-cidr"
+                v-model="cidr"
+                @update:model-value="configError = ''"
+                :aria-label="t.targetCidr"
+                type="text"
+                :placeholder="t.cidrPlaceholder"
+                :aria-invalid="!!configError"
+                :aria-describedby="configError ? 'cidr-error' : undefined"
+                :disabled="isScanning"
+              />
+              <span
+                v-if="configError"
+                id="cidr-error"
+                role="alert"
+                class="field-error"
+                >{{ configError }}</span
+              >
             </div>
-            <div class="panel-body">
-              <div class="form-group">
-                <label>{{ t.targetCidr }}</label>
-                <VeyInput
-                  v-model="cidr"
-                  type="text"
-                  :placeholder="t.cidrPlaceholder"
+
+            <div class="form-row">
+              <div class="form-group flex-1">
+                <label for="scan-mode">{{ t.scanMode }}</label>
+                <VeySelect
+                  id="scan-mode"
+                  v-model="scanType"
+                  :aria-label="t.scanMode"
+                  :options="scanTypeOptions"
                   :disabled="isScanning"
                 />
               </div>
 
-              <div class="form-row">
-                <div class="form-group flex-1">
-                  <label>{{ t.scanMode }}</label>
-                  <VeySelect
-                    v-model="scanType"
-                    :options="scanTypeOptions"
-                    :disabled="isScanning"
-                  />
-                </div>
-
-                <div class="form-group flex-1">
-                  <label>{{ t.timeoutSec }}</label>
-                  <VeyInput
-                    v-model="timeout"
-                    type="number"
-                    step="0.1"
-                    min="0.1"
-                    max="5.0"
-                    :disabled="isScanning"
-                  />
-                </div>
-              </div>
-
-              <div class="form-group" v-if="scanType === 'tcp'">
-                <label>{{ t.portsLabel }}</label>
+              <div class="form-group flex-1">
+                <label for="scan-timeout">{{ t.timeoutSec }}</label>
                 <VeyInput
-                  v-model="ports"
-                  type="text"
-                  :placeholder="t.portsPlaceholder"
-                  :disabled="isScanning"
-                />
-              </div>
-
-              <div class="form-group">
-                <label>{{ t.concurrencyLimit }}</label>
-                <VeyInput
-                  v-model="maxConcurrency"
+                  id="scan-timeout"
+                  v-model="timeout"
+                  :aria-label="t.timeoutSec"
                   type="number"
-                  min="1"
-                  max="256"
+                  step="0.1"
+                  min="0.1"
+                  max="5.0"
                   :disabled="isScanning"
                 />
               </div>
-
-              <VeyAlert v-if="configError" type="error" show-icon>
-                {{ configError }}
-              </VeyAlert>
-
-              <div class="action-buttons">
-                <VeyButton
-                  class="scan-action"
-                  type="secondary"
-                  size="large"
-                  :loading="isScanning"
-                  :disabled="isScanning"
-                  @click="startScan"
-                >
-                  <VeyIcon v-if="!isScanning" name="play" :size="16" />
-                  {{ isScanning ? t.scanning : t.startScan }}
-                </VeyButton>
-                <VeyButton
-                  v-if="isScanning"
-                  class="scan-action"
-                  type="danger"
-                  size="large"
-                  :loading="isCanceling"
-                  :disabled="isCanceling"
-                  @click="cancelScan"
-                >
-                  <VeyIcon v-if="!isCanceling" name="stop" :size="16" />
-                  {{ isCanceling ? t.cancelingScan : t.cancelScan }}
-                </VeyButton>
-              </div>
             </div>
-          </VeyGlassSurface>
 
-          <!-- 实时扫描看板/指标 -->
-          <VeyGlassSurface
-            class="panel stats-panel"
-            v-if="isScanning || stats.totalAlive > 0"
-          >
-            <div class="panel-header">
-              <VeyIcon name="chart" :size="16" />
-              <span>{{ t.scanOverview }}</span>
+            <div class="form-group" v-if="scanType === 'tcp'">
+              <label for="scan-ports">{{ t.portsLabel }}</label>
+              <VeyInput
+                id="scan-ports"
+                v-model="ports"
+                :aria-label="t.portsLabel"
+                type="text"
+                :placeholder="t.portsPlaceholder"
+                :disabled="isScanning"
+              />
             </div>
-            <div class="panel-body">
-              <!-- 实时进度条 -->
-              <div class="progress-bar-container" v-if="isScanning">
-                <div class="progress-bar-header">
-                  <span>{{ t.executing }}</span>
-                  <span>{{ scanProgress }}%</span>
-                </div>
-                <div class="progress-bar-track">
-                  <div
-                    class="progress-bar-fill"
-                    :style="{ width: scanProgress + '%' }"
-                  ></div>
-                </div>
-                <div class="progress-meta">
-                  <span>{{ t.progress(scannedHosts, totalHosts) }}</span>
-                  <span>{{ t.currentIp(currentHost) }}</span>
-                </div>
-              </div>
 
-              <!-- 数据快照指标 -->
-              <div class="stats-grid">
-                <div class="stat-card">
-                  <span class="stat-label">{{ t.aliveHosts }}</span>
-                  <span class="stat-val text-success">{{
-                    stats.totalAlive
-                  }}</span>
-                </div>
-                <div class="stat-card">
-                  <span class="stat-label">{{ t.openPorts }}</span>
-                  <span class="stat-val text-info">{{
-                    stats.openPortCount
-                  }}</span>
-                </div>
-                <div class="stat-card" v-if="isScanning">
-                  <span class="stat-label">{{ t.elapsedTime }}</span>
-                  <span class="stat-val font-mono">{{ scanDuration }}s</span>
-                </div>
-                <div class="stat-card" v-else-if="selectedTask">
-                  <span class="stat-label">{{ t.totalTime }}</span>
-                  <span class="stat-val font-mono">{{ totalTime }}s</span>
-                </div>
-              </div>
+            <div class="form-group">
+              <label for="scan-concurrency">{{ t.concurrencyLimit }}</label>
+              <VeyInput
+                id="scan-concurrency"
+                v-model="maxConcurrency"
+                :aria-label="t.concurrencyLimit"
+                type="number"
+                min="1"
+                max="256"
+                :disabled="isScanning"
+              />
+            </div>
 
-              <!-- 端口分布 -->
-              <div
-                class="ports-chart-container"
-                v-if="stats.sortedPorts.length > 0"
+            <div class="action-buttons">
+              <VeyButton
+                class="scan-action"
+                data-ui="start-scan"
+                type="secondary"
+                size="large"
+                :loading="isScanning"
+                :disabled="isScanning"
+                @click="startScan"
               >
-                <label>{{ t.popularPorts }}</label>
-                <div class="port-bar-list">
-                  <div
-                    v-for="item in stats.sortedPorts"
-                    :key="item.port"
-                    class="port-bar-item"
-                  >
-                    <span class="port-num font-mono">PORT {{ item.port }}</span>
-                    <div class="port-track">
-                      <div
-                        class="port-fill"
-                        :style="{
-                          width: (item.count / stats.totalAlive) * 100 + '%',
-                        }"
-                      ></div>
-                    </div>
-                    <span class="port-count font-mono">{{
-                      t.hostsCount(item.count)
-                    }}</span>
-                  </div>
-                </div>
+                {{ isScanning ? t.scanning : t.startScan }}
+              </VeyButton>
+              <VeyButton
+                v-if="isScanning"
+                class="scan-action"
+                data-ui="cancel-scan"
+                type="danger"
+                size="large"
+                :loading="isCanceling"
+                :disabled="isCanceling"
+                @click="cancelScan"
+              >
+                {{ isCanceling ? t.cancelingScan : t.cancelScan }}
+              </VeyButton>
+            </div>
+          </div>
+        </section>
+
+        <!-- 实时扫描看板/指标 -->
+        <section
+          class="panel stats-panel"
+          v-if="isScanning || stats.totalAlive > 0"
+        >
+          <div class="panel-header">
+            <VeyIcon name="chart" :size="16" />
+            <span>{{ t.scanOverview }}</span>
+          </div>
+          <div class="panel-body">
+            <!-- 实时进度条 -->
+            <div class="progress-bar-container" v-if="isScanning">
+              <div class="progress-bar-header">
+                <span>{{ t.executing }}</span>
+                <span>{{ scanProgress }}%</span>
+              </div>
+              <div class="progress-bar-track">
+                <div
+                  class="progress-bar-fill"
+                  :style="{ width: scanProgress + '%' }"
+                ></div>
+              </div>
+              <div class="progress-meta">
+                <span>{{ t.progress(scannedHosts, totalHosts) }}</span>
+                <span>{{ t.currentIp(currentHost) }}</span>
               </div>
             </div>
-          </VeyGlassSurface>
-        </div>
 
-        <div class="body-right" data-ui="scan-workspace">
-          <VeyTabs v-model="activeTab" :tabs="scanTabs" />
-
-          <div class="tab-content" v-if="activeTab === 'realtime'">
-            <HostGridPanel
-              :ip-list="ipList"
-              :ip-states="ipStates"
-              :results="currentResults"
-              :interactive="isScanning || Boolean(selectedTask)"
-              :collapsed="activeWorkspacePanel !== 'hosts'"
-              @select="highlightHost"
-              @toggle="toggleWorkspacePanel('hosts')"
-            />
-
-            <!-- 报告结果指纹列表 -->
-            <VeyGlassSurface
-              class="panel results-panel"
-              :class="{ collapsed: activeWorkspacePanel !== 'report' }"
-            >
-              <button
-                type="button"
-                class="panel-header panel-toggle"
-                :aria-expanded="activeWorkspacePanel === 'report'"
-                @click="toggleWorkspacePanel('report')"
-              >
-                <VeyIcon class="panel-chevron" name="chevron-down" :size="16" />
-                <VeyIcon name="server" :size="16" />
-                <span>{{ t.assetReport }}</span>
-                <span class="panel-count">{{
-                  t.itemsCount(currentResults.length)
+            <!-- 数据快照指标 -->
+            <div class="stats-grid">
+              <div class="stat-card">
+                <span class="stat-label">{{ t.aliveHosts }}</span>
+                <span class="stat-val text-success">{{
+                  stats.totalAlive
                 }}</span>
-              </button>
-              <div
-                v-if="activeWorkspacePanel === 'report'"
-                class="panel-body report-scroll"
-              >
-                <VeyEmpty
-                  v-if="currentResults.length === 0"
-                  icon="network"
-                  :description="t.realtimeReportDesc"
-                />
+              </div>
+              <div class="stat-card">
+                <span class="stat-label">{{ t.openPorts }}</span>
+                <span class="stat-val text-info">{{
+                  stats.openPortCount
+                }}</span>
+              </div>
+              <div class="stat-card" v-if="isScanning">
+                <span class="stat-label">{{ t.elapsedTime }}</span>
+                <span class="stat-val font-mono">{{ scanDuration }}s</span>
+              </div>
+              <div class="stat-card" v-else-if="selectedTask">
+                <span class="stat-label">{{ t.totalTime }}</span>
+                <span class="stat-val font-mono">{{ totalTime }}s</span>
+              </div>
+            </div>
 
-                <div class="results-list" v-else>
-                  <div
-                    v-for="host in currentResults"
-                    :key="host.host"
-                    :id="'host-' + host.host"
-                    class="host-card"
-                    :class="{ expanded: host.expanded }"
+            <!-- 端口分布 -->
+            <div
+              class="ports-chart-container"
+              v-if="stats.sortedPorts.length > 0"
+            >
+              <label>{{ t.popularPorts }}</label>
+              <div class="port-bar-list">
+                <div
+                  v-for="item in stats.sortedPorts"
+                  :key="item.port"
+                  class="port-bar-item"
+                >
+                  <span class="port-num font-mono">PORT {{ item.port }}</span>
+                  <div class="port-track">
+                    <div
+                      class="port-fill"
+                      :style="{
+                        width: (item.count / stats.totalAlive) * 100 + '%',
+                      }"
+                    ></div>
+                  </div>
+                  <span class="port-count font-mono">{{
+                    t.hostsCount(item.count)
+                  }}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div class="body-right" data-ui="scan-workspace">
+        <VeyTabs v-model="activeTab" :tabs="scanTabs" />
+
+        <div class="tab-content" v-if="activeTab === 'realtime'">
+          <HostGridPanel
+            :ip-list="ipList"
+            :ip-states="ipStates"
+            :results="currentResults"
+            :interactive="isScanning || Boolean(selectedTask)"
+            :collapsed="activeWorkspacePanel !== 'hosts'"
+            @select="highlightHost"
+            @toggle="toggleWorkspacePanel('hosts')"
+          />
+
+          <!-- 报告结果指纹列表 -->
+          <section
+            class="panel results-panel"
+            :class="{ collapsed: activeWorkspacePanel !== 'report' }"
+          >
+            <button
+              type="button"
+              class="panel-header panel-toggle"
+              :aria-expanded="activeWorkspacePanel === 'report'"
+              @click="toggleWorkspacePanel('report')"
+            >
+              <VeyIcon class="panel-chevron" name="chevron-down" :size="16" />
+              <VeyIcon name="server" :size="16" />
+              <span>{{ t.assetReport }}</span>
+              <span class="panel-count">{{
+                t.itemsCount(currentResults.length)
+              }}</span>
+            </button>
+            <div
+              v-if="activeWorkspacePanel === 'report'"
+              class="panel-body report-scroll"
+              :class="{ 'empty-state': !currentResults.length }"
+              data-ui="report-list"
+            >
+              <VeyEmpty
+                v-if="currentResults.length === 0"
+                icon="network"
+                :description="t.realtimeReportDesc"
+              />
+
+              <div class="results-list" v-else>
+                <div
+                  v-for="host in currentResults"
+                  :key="host.host"
+                  :id="'host-' + host.host"
+                  class="host-card"
+                  :class="{ expanded: host.expanded }"
+                >
+                  <button
+                    type="button"
+                    class="card-summary"
+                    data-ui="report-summary"
+                    :aria-expanded="!!host.expanded"
                     @click="host.expanded = !host.expanded"
                   >
-                    <div class="card-summary">
-                      <div class="summary-left">
-                        <span class="icon-chevron"></span>
-                        <span class="host-ip font-mono">{{ host.host }}</span>
-                        <span
-                          class="badge-ports"
-                          v-if="portCount(host, 'open') > 0"
-                        >
-                          {{ t.openPortsCount(portCount(host, "open")) }}
-                        </span>
-                        <span
-                          class="badge-ports closed"
-                          v-if="portCount(host, 'closed') > 0"
-                        >
-                          {{ t.closedPortsCount(portCount(host, "closed")) }}
-                        </span>
-                      </div>
-                      <div class="summary-right font-mono">
-                        {{ host.detail }}
-                      </div>
-                    </div>
+                    <span class="summary-left">
+                      <span class="icon-chevron"></span>
+                      <span class="host-ip font-mono">{{ host.host }}</span>
+                      <span
+                        class="badge-ports"
+                        v-if="portCount(host, 'open') > 0"
+                      >
+                        {{ t.openPortsCount(portCount(host, "open")) }}
+                      </span>
+                      <span
+                        class="badge-ports closed"
+                        v-if="portCount(host, 'closed') > 0"
+                      >
+                        {{ t.closedPortsCount(portCount(host, "closed")) }}
+                      </span>
+                    </span>
+                    <span class="summary-right font-mono">
+                      {{ host.detail }}
+                    </span>
+                  </button>
 
-                    <!-- 展开显示详情 -->
-                    <div class="card-detail" v-if="host.expanded">
-                      <div class="detail-section">
-                        <div class="section-title">{{ t.portDetailTitle }}</div>
-                        <div
-                          class="ports-table-wrapper"
-                          v-if="host.parsedPorts && host.parsedPorts.length > 0"
-                        >
-                          <table class="ports-table">
-                            <thead>
-                              <tr>
-                                <th>{{ t.thPort }}</th>
-                                <th>{{ t.thStatus }}</th>
-                                <th>{{ t.thBanner }}</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              <tr v-for="p in host.parsedPorts" :key="p.port">
-                                <td class="font-mono text-primary">
-                                  PORT {{ p.port }}
-                                </td>
-                                <td>
-                                  <span class="badge-status" :class="p.status">
-                                    {{ portStatusLabel(p.status) }}
-                                  </span>
-                                </td>
-                                <td>
-                                  <code class="banner-code font-mono">{{
-                                    portBannerText(p)
-                                  }}</code>
-                                </td>
-                              </tr>
-                            </tbody>
-                          </table>
-                        </div>
-                        <div class="no-ports-notice" v-else>
-                          {{ t.hostIcmpOnlyNotice }}
-                        </div>
+                  <!-- 展开显示详情 -->
+                  <div class="card-detail" v-if="host.expanded">
+                    <div class="detail-section">
+                      <div class="section-title">{{ t.portDetailTitle }}</div>
+                      <div
+                        class="ports-table-wrapper"
+                        v-if="host.parsedPorts && host.parsedPorts.length > 0"
+                      >
+                        <table class="ports-table">
+                          <thead>
+                            <tr>
+                              <th>{{ t.thPort }}</th>
+                              <th>{{ t.thStatus }}</th>
+                              <th>{{ t.thBanner }}</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            <tr v-for="p in host.parsedPorts" :key="p.port">
+                              <td class="font-mono text-primary">
+                                PORT {{ p.port }}
+                              </td>
+                              <td>
+                                <span class="badge-status" :class="p.status">
+                                  {{ portStatusLabel(p.status) }}
+                                </span>
+                              </td>
+                              <td>
+                                <code class="banner-code font-mono">{{
+                                  portBannerText(p)
+                                }}</code>
+                              </td>
+                            </tr>
+                          </tbody>
+                        </table>
+                      </div>
+                      <div class="no-ports-notice" v-else>
+                        {{ t.hostIcmpOnlyNotice }}
                       </div>
                     </div>
                   </div>
                 </div>
               </div>
-            </VeyGlassSurface>
-          </div>
+            </div>
+          </section>
+        </div>
 
-          <!-- 历史报告 TAB -->
-          <div class="tab-content" v-else>
-            <VeyGlassSurface class="panel history-panel">
-              <div class="panel-header">
-                <VeyIcon name="log" :size="16" />
-                <span>{{ t.historyReports }}</span>
-              </div>
-              <div class="panel-body report-scroll">
-                <VeyEmpty
-                  v-if="tasksList.length === 0"
-                  icon="log"
-                  :description="t.historyReportDesc"
-                />
+        <!-- 历史报告 TAB -->
+        <div class="tab-content" v-else>
+          <section class="panel history-panel">
+            <div class="panel-header">
+              <VeyIcon name="log" :size="16" />
+              <span>{{ t.historyReports }}</span>
+              <VeyButton
+                v-if="tasksList.length || !historyFailed"
+                class="refresh-history"
+                data-ui="refresh-history"
+                size="small"
+                :disabled="loadingHistory || !!deleting || !!openingTask"
+                @click="fetchTasksList()"
+                >{{ historyFailed ? t.retry : t.refresh }}</VeyButton
+              >
+            </div>
+            <div
+              class="panel-body report-scroll"
+              data-ui="history-list"
+              :aria-busy="loadingHistory"
+              :class="{ 'empty-state': !tasksList.length }"
+            >
+              <span v-if="!tasksList.length && loadingHistory" role="status">{{
+                t.loading
+              }}</span>
+              <VeyButton
+                v-else-if="!tasksList.length && historyFailed"
+                data-ui="retry-history"
+                @click="fetchTasksList()"
+                >{{ t.retry }}</VeyButton
+              >
+              <VeyEmpty
+                v-else-if="!tasksList.length"
+                icon="log"
+                :description="t.historyReportDesc"
+              />
 
-                <div class="history-list" v-else>
-                  <div
-                    v-for="task in tasksList"
-                    :key="task.id"
-                    class="history-item"
+              <div class="history-list" v-else>
+                <div
+                  v-for="task in tasksList"
+                  :key="task.id"
+                  class="history-item"
+                >
+                  <button
+                    type="button"
+                    class="history-left"
+                    data-ui="open-history"
+                    :disabled="
+                      isScanning || !!openingTask || deleting === task.id
+                    "
+                    :aria-busy="openingTask === task.id"
                     @click="handleHistoryItemClick(task.id)"
                   >
-                    <div class="history-left">
-                      <div class="history-cidr font-mono">{{ task.cidr }}</div>
-                      <div class="history-meta">
-                        <span>{{
-                          t.scanMethod(
-                            task.scan_type === "tcp"
-                              ? t.tcpModeLabel
-                              : t.icmpModeLabel,
-                          )
-                        }}</span>
-                        <span>{{ t.scanPorts(task.ports) }}</span>
-                        <span>{{
-                          t.scanTime(new Date(task.created_at).toLocaleString())
-                        }}</span>
-                      </div>
-                    </div>
+                    <span class="history-cidr font-mono">{{ task.cidr }}</span>
+                    <span class="history-meta">
+                      <span>{{
+                        t.scanMethod(
+                          task.scan_type === "tcp"
+                            ? t.tcpModeLabel
+                            : t.icmpModeLabel,
+                        )
+                      }}</span>
+                      <span>{{ t.scanPorts(task.ports) }}</span>
+                      <span>{{
+                        t.scanTime(new Date(task.created_at).toLocaleString())
+                      }}</span>
+                    </span>
+                  </button>
 
-                    <div class="history-right">
-                      <span
-                        class="history-stat"
-                        v-html="t.foundAliveHosts(task.alive_hosts)"
-                      ></span>
-                      <VeyButton
-                        type="danger"
-                        size="small"
-                        @click="showDeleteConfirm(task.id, $event)"
-                      >
-                        <VeyIcon name="trash" :size="14" />
-                        {{ t.delete }}
-                      </VeyButton>
-                    </div>
+                  <div class="history-right">
+                    <span class="history-stat">{{
+                      t.foundAliveHosts(task.alive_hosts)
+                    }}</span>
+                    <VeyButton
+                      data-ui="delete-history"
+                      :loading="deleting === task.id"
+                      :disabled="!!deleting || !!openingTask"
+                      type="danger"
+                      size="small"
+                      @click="deleteTarget = task"
+                    >
+                      {{ t.delete }}
+                    </VeyButton>
                   </div>
                 </div>
               </div>
-            </VeyGlassSurface>
-          </div>
+            </div>
+          </section>
         </div>
       </div>
-      <!-- 删除确认弹窗 -->
-      <VeyModal
-        :visible="deleteModalVisible"
-        :title="t.confirmDelete"
-        :message="t.confirmDeleteMessage"
-        :confirm-text="t.confirmDelete"
-        :cancel-text="t.cancel"
-        type="danger"
-        @confirm="handleConfirmDelete"
-        @cancel="handleCancelDelete"
-      />
     </div>
-  </VeyGlassProvider>
+    <VeyToast :toasts="toasts" :close-label="t.close" @close="closeToast" />
+    <!-- 删除确认弹窗 -->
+    <VeyModal
+      :visible="!!deleteTarget"
+      :title="t.confirmDelete"
+      :message="
+        deleteTarget
+          ? t.confirmDeleteMessage(
+              deleteTarget.cidr,
+              new Date(deleteTarget.created_at).toLocaleString(),
+            )
+          : ''
+      "
+      :confirm-text="t.confirmDelete"
+      :cancel-text="t.cancel"
+      type="danger"
+      @confirm="handleConfirmDelete"
+      @cancel="deleteTarget = null"
+    />
+  </div>
 </template>
 
 <style>
@@ -679,6 +747,8 @@ body,
 
 /* 面板通用组件 */
 .panel {
+  background: var(--vdl-bg-panel);
+  border: 1px solid var(--vdl-border-default);
   min-height: 0;
   border-radius: var(--vdl-radius-md);
   display: flex;
@@ -696,7 +766,7 @@ body,
   font-weight: 700;
   font-size: 13px;
   color: var(--vdl-text-primary);
-  background-color: color-mix(in srgb, var(--vdl-bg-panel) 72%, transparent);
+  background-color: var(--vdl-bg-muted);
 }
 
 .panel-toggle {
@@ -816,12 +886,6 @@ body,
   width: 100%;
 }
 
-.scan-action .vl-button-content {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--vdl-space-2);
-}
-
 /* 进度条 */
 .progress-bar-container {
   margin-bottom: var(--vdl-space-4);
@@ -840,7 +904,7 @@ body,
 
 .progress-bar-track {
   height: 6px;
-  background: rgba(0, 0, 0, 0.06);
+  background: var(--vdl-bg-muted);
   border-radius: 99px;
   overflow: hidden;
 }
@@ -922,7 +986,7 @@ body,
 .port-track {
   flex: 1;
   height: 8px;
-  background: rgba(0, 0, 0, 0.06);
+  background: var(--vdl-bg-muted);
   border-radius: 4px;
   overflow: hidden;
   margin: 0 var(--vdl-space-3);
@@ -967,20 +1031,48 @@ body,
   overscroll-behavior: contain;
 }
 
-.empty-state {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  padding: 40px;
-  text-align: center;
-  color: var(--vdl-text-muted);
+/* Toast 挂载在 body，避开右上角的环境重试和历史刷新入口。 */
+body:has([data-page="host-scanner"]) .vl-toast-container {
+  top: auto;
+  bottom: var(--vdl-space-4);
 }
 
-.empty-state p {
+.empty-state {
+  display: grid;
+  place-items: center;
+  color: var(--vdl-text-muted);
+}
+.field-error {
+  color: var(--vdl-danger);
   font-size: 12px;
-  margin-top: var(--vdl-space-3);
-  max-width: 320px;
+}
+.refresh-history {
+  margin-left: auto;
+}
+.history-left,
+.card-summary {
+  min-width: 0;
+  text-align: left;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  overflow-wrap: anywhere;
+}
+.history-left {
+  flex: 1;
+  padding: 0;
+}
+.history-left:disabled {
+  cursor: default;
+  color: var(--vdl-text-muted);
+}
+.history-left:focus-visible,
+.card-summary:focus-visible,
+.panel-toggle:focus-visible {
+  outline: 2px solid var(--vdl-primary);
+  outline-offset: -2px;
 }
 
 .results-list {
@@ -993,9 +1085,7 @@ body,
   border: 1px solid var(--vdl-border-default);
   border-radius: var(--vdl-radius-sm);
   background-color: var(--vdl-bg-card);
-  cursor: pointer;
   overflow: hidden;
-  transition: all 0.2s;
 }
 
 .host-card:nth-child(odd) {
@@ -1016,6 +1106,8 @@ body,
 }
 
 .card-summary {
+  width: 100%;
+  flex-wrap: wrap;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
@@ -1025,7 +1117,7 @@ body,
 }
 
 .summary-left {
-  flex: 0 0 auto;
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -1162,13 +1254,13 @@ body,
   border: 1px solid var(--vdl-border-default);
   border-radius: var(--vdl-radius-md);
   background-color: var(--vdl-bg-card);
-  cursor: pointer;
-  transition: all 0.2s;
+  gap: var(--vdl-space-3);
 }
 
-.history-item:hover {
+.history-item:hover,
+.history-item:focus-within {
   border-color: var(--vdl-primary);
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.03);
+  background-color: var(--vdl-bg-active);
 }
 
 .history-cidr {
@@ -1177,6 +1269,7 @@ body,
 }
 
 .history-meta {
+  flex-wrap: wrap;
   display: flex;
   gap: 12px;
   font-size: 11px;
@@ -1190,25 +1283,9 @@ body,
   gap: var(--vdl-space-4);
 }
 
-.history-right .vl-button-content {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--vdl-space-1);
-}
-
-.history-right .vl-icon {
-  display: block;
-  flex: 0 0 auto;
-}
-
 .history-stat {
   font-size: 12px;
   color: var(--vdl-text-secondary);
-}
-
-.history-stat strong {
-  color: var(--vdl-success);
-  font-size: 14px;
 }
 
 @media (max-width: 980px) {

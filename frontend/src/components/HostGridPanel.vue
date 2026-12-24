@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
-import { VeyGlassSurface, VeyIcon } from "@veydeck/vue";
+import { VeyIcon } from "@veydeck/vue";
 import type {
   HostScanResult,
   HostState,
@@ -54,6 +54,29 @@ const hostStateVisualMap = computed(
     ) as Record<HostVisualState, (typeof hostStateVisuals.value)[number]>,
 );
 
+const focusedIndex = ref(0);
+
+/** 网格只占一个 Tab 停靠点，方向键按每行 16 列移动。 */
+function moveFocus(event: KeyboardEvent, index: number) {
+  const last = props.ipList.length - 1;
+  const targets: Record<string, number> = {
+    ArrowLeft: index - 1,
+    ArrowRight: index + 1,
+    ArrowUp: index - 16,
+    ArrowDown: index + 16,
+    Home: 0,
+    End: last,
+  };
+  const target = targets[event.key];
+  if (target === undefined) return;
+  event.preventDefault();
+  if (target < 0 || target > last) return;
+  const cell = (
+    event.currentTarget as HTMLElement
+  ).parentElement?.children.item(target);
+  if (cell instanceof HTMLButtonElement) cell.focus();
+}
+
 const hoveredIp = ref<string | null>(null);
 const hoveredIpDetails = computed(() => {
   if (!hoveredIp.value || !props.interactive) return null;
@@ -91,11 +114,7 @@ function tooltipColumnClass(index: number) {
 </script>
 
 <template>
-  <VeyGlassSurface
-    class="host-grid-panel"
-    :class="{ collapsed }"
-    data-ui="host-grid"
-  >
+  <section class="host-grid-panel" :class="{ collapsed }" data-ui="host-grid">
     <button
       type="button"
       class="host-grid-toolbar"
@@ -131,6 +150,13 @@ function tooltipColumnClass(index: number) {
           :key="ip"
           type="button"
           class="host-grid-cell"
+          :disabled="!interactive"
+          :tabindex="
+            interactive && index === Math.min(focusedIndex, ipList.length - 1)
+              ? 0
+              : -1
+          "
+          @keydown="moveFocus($event, index)"
           :class="[
             ipStates[ip]?.status ?? 'pending',
             { 'is-tooltip-below': isTooltipBelow(index) },
@@ -139,7 +165,10 @@ function tooltipColumnClass(index: number) {
           :aria-label="`${ip} ${getHostVisual(ipStates[ip]?.status).label}`"
           @mouseenter="hoveredIp = ip"
           @mouseleave="hoveredIp = null"
-          @focus="hoveredIp = ip"
+          @focus="
+            focusedIndex = index;
+            hoveredIp = ip;
+          "
           @blur="hoveredIp = null"
           @click="emit('select', ip)"
         >
@@ -169,11 +198,13 @@ function tooltipColumnClass(index: number) {
         </button>
       </div>
     </div>
-  </VeyGlassSurface>
+  </section>
 </template>
 
 <style scoped>
 .host-grid-panel {
+  background: var(--vdl-bg-panel);
+  border: 1px solid var(--vdl-border-default);
   flex: 1 1 0;
   min-width: 0;
   min-height: 0;
@@ -335,11 +366,14 @@ function tooltipColumnClass(index: number) {
     box-shadow 0.18s ease;
 }
 
-.host-grid-cell:hover,
+.host-grid-cell:disabled {
+  cursor: default;
+}
+.host-grid-cell:enabled:hover,
 .host-grid-cell:focus-visible {
   z-index: 10;
   transform: scale(1.16);
-  outline: none;
+  outline: 2px solid var(--vdl-primary);
   box-shadow: var(--vdl-shadow-panel);
 }
 

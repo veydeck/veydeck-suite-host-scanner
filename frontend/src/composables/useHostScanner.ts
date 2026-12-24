@@ -1,4 +1,5 @@
 import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
+import type { ToastItem } from "@veydeck/vue";
 import axios from "axios";
 import { t } from "@/i18n";
 import type {
@@ -43,12 +44,47 @@ export function useHostScanner() {
   const ipList = ref<string[]>([]);
   const ipStates = reactive<Record<string, HostState>>({});
   const configError = ref("");
+  const loadingHistory = ref(true);
+  const historyFailed = ref(false);
+  const openingTask = ref("");
+  let listRequest = 0;
+  let disposed = false;
+  const toasts = ref<ToastItem[]>([]);
+  const toastTimers = new Map<string, number>();
+  let toastId = 0;
+
+  /** 清除通知及关联计时器，避免窗口销毁后继续更新界面。 */
+  function closeToast(id: string) {
+    window.clearTimeout(toastTimers.get(id));
+    toastTimers.delete(id);
+    toasts.value = toasts.value.filter((item) => item.id !== id);
+  }
+
+  /** 同一条错误在可见期间只展示一次，不挤占表单或报告区域。 */
+  function notifyError(message: string) {
+    if (disposed || toasts.value.some((item) => item.message === message))
+      return;
+    const id = String(++toastId);
+    toasts.value.push({
+      id,
+      type: "error",
+      title: t.value.errorTitle,
+      message,
+    });
+    toastTimers.set(
+      id,
+      window.setTimeout(() => closeToast(id), 5000),
+    );
+  }
 
   const scanTabs = computed(() => [
     { name: "realtime", label: t.value.tabRealtime },
     {
       name: "history",
-      label: t.value.historyReportsCount(tasksList.value.length),
+      label:
+        !tasksList.value.length && (historyFailed.value || loadingHistory.value)
+          ? t.value.historyReports
+          : t.value.historyReportsCount(tasksList.value.length),
     },
   ]);
 
@@ -150,7 +186,8 @@ export function useHostScanner() {
   /**
    * @description 获取容器网络环境并推导默认扫描网段。
    */
-  async function fetchNetworkEnv() {
+  async function fetchNetworkEnv(retry = false) {
+    if (retry && isFetchingEnv.value) return;
     try {
       isFetchingEnv.value = true;
       const { data } = await axios.get<NetworkInfo>(
@@ -158,12 +195,12 @@ export function useHostScanner() {
       );
       networkInfo.value = data;
       const parts = data.containerIp.split(".");
-      if (data.containerIp !== "127.0.0.1" && parts.length === 4) {
+      if (!retry && data.containerIp !== "127.0.0.1" && parts.length === 4) {
         cidr.value = `${parts[0]}.${parts[1]}.${parts[2]}.0/24`;
         initIpGrid();
       }
-    } catch (error) {
-      console.error(t.value.fetchEnvFailed, error);
+    } catch {
+      notifyError(t.value.fetchEnvFailed);
     } finally {
       isFetchingEnv.value = false;
     }
@@ -173,13 +210,22 @@ export function useHostScanner() {
    * @description 刷新历史扫描任务列表。
    */
   async function fetchTasksList(): Promise<ScanTask[]> {
+    const request = ++listRequest;
+    loadingHistory.value = true;
     try {
       const { data } = await axios.get<ScanTask[]>(`${apiBase}/tasks`);
+      if (disposed || request !== listRequest) return [];
       tasksList.value = data;
+      historyFailed.value = false;
       return data;
-    } catch (error) {
-      console.error(t.value.fetchTasksFailed, error);
+    } catch {
+      if (!disposed && request === listRequest) {
+        historyFailed.value = true;
+        notifyError(t.value.fetchTasksFailed);
+      }
       return [];
+    } finally {
+      if (request === listRequest) loadingHistory.value = false;
     }
   }
 
@@ -188,7 +234,7 @@ export function useHostScanner() {
    */
   async function fetchTaskDetail(
     taskId: string,
-    options: { markUnknownOffline?: boolean } = {},
+    options: { markUnknownOffline?: boolean; fromHistory?: boolean } = {},
   ): Promise<ScanTask | null> {
     try {
       const markUnknownOffline = options.markUnknownOffline ?? true;
@@ -196,6 +242,14 @@ export function useHostScanner() {
         task: ScanTask;
         results: HostScanResult[];
       }>(`${apiBase}/tasks/${taskId}`);
+      if (
+        disposed ||
+        (options.fromHistory &&
+          (activeTab.value !== "history" ||
+            isScanning.value ||
+            openingTask.value !== taskId))
+      )
+        return null;
       selectedTask.value = data.task;
       currentResults.value = data.results.map((result) => {
         let parsedPorts: PortScanDetail[] = [];
@@ -225,8 +279,8 @@ export function useHostScanner() {
         };
       });
       return data.task;
-    } catch (error) {
-      console.error(t.value.fetchTaskDetailFailed, error);
+    } catch {
+      notifyError(t.value.fetchTaskDetailFailed);
       return null;
     }
   }
@@ -446,8 +500,7 @@ export function useHostScanner() {
       }
       scanStartedAt = 0;
       const message = getRequestErrorMessage(error);
-      configError.value =
-        typeof message === "string" ? message : t.value.startScanFailed;
+      notifyError(message || t.value.startScanFailed);
     }
   }
 
@@ -470,8 +523,7 @@ export function useHostScanner() {
     } catch (error) {
       isCanceling.value = false;
       const message = getRequestErrorMessage(error);
-      configError.value =
-        typeof message === "string" ? message : t.value.cancelScanFailed;
+      notifyError(message || t.value.cancelScanFailed);
     }
   }
 
@@ -479,27 +531,23 @@ export function useHostScanner() {
    * @description 删除历史任务及其扫描结果。
    */
   async function deleteTask(taskId: string) {
-    try {
-      await axios.delete(`${apiBase}/tasks/${taskId}`);
-      if (selectedTask.value?.id === taskId) {
-        sse?.close();
-        sse = null;
-        if (timerInterval !== null) {
-          window.clearInterval(timerInterval);
-          timerInterval = null;
-        }
-        isScanning.value = false;
-        isCanceling.value = false;
-        currentTaskId.value = null;
-        selectedTask.value = null;
-        currentResults.value = [];
-        initIpGrid();
+    await axios.delete(`${apiBase}/tasks/${taskId}`);
+    if (selectedTask.value?.id === taskId) {
+      sse?.close();
+      sse = null;
+      if (timerInterval !== null) {
+        window.clearInterval(timerInterval);
+        timerInterval = null;
       }
-      await fetchTasksList();
-    } catch (err) {
-      console.error(err);
-      throw new Error("删除任务失败");
+      isScanning.value = false;
+      isCanceling.value = false;
+      currentTaskId.value = null;
+      selectedTask.value = null;
+      currentResults.value = [];
+      initIpGrid();
     }
+    tasksList.value = tasksList.value.filter((task) => task.id !== taskId);
+    await fetchTasksList();
   }
 
   /**
@@ -571,21 +619,16 @@ export function useHostScanner() {
     return task.timeout;
   });
 
-  /**
-   * @description 展开指定主机结果并滚动到对应报告。
-   */
-  function highlightHost(ip: string) {
-    const result = currentResults.value.find((item) => item.host === ip);
-    if (!result) return;
-    result.expanded = !result.expanded;
-    document
-      .getElementById(`host-${ip}`)
-      ?.scrollIntoView({ behavior: "smooth", block: "center" });
-  }
-
+  /** 只在成功取回所选报告后离开历史列表，不覆盖正在显示的实时任务。 */
   async function handleHistoryItemClick(taskId: string) {
-    await fetchTaskDetail(taskId);
-    activeTab.value = "realtime";
+    if (openingTask.value || isScanning.value) return;
+    openingTask.value = taskId;
+    try {
+      const task = await fetchTaskDetail(taskId, { fromHistory: true });
+      if (task) activeTab.value = "realtime";
+    } finally {
+      openingTask.value = "";
+    }
   }
 
   onMounted(() => {
@@ -598,6 +641,9 @@ export function useHostScanner() {
   });
 
   onUnmounted(() => {
+    disposed = true;
+    for (const timer of toastTimers.values()) window.clearTimeout(timer);
+    toastTimers.clear();
     sse?.close();
     if (timerInterval !== null) window.clearInterval(timerInterval);
   });
@@ -631,7 +677,14 @@ export function useHostScanner() {
     startScan,
     cancelScan,
     deleteTask,
-    highlightHost,
+    toasts,
+    closeToast,
+    notifyError,
+    loadingHistory,
+    historyFailed,
+    openingTask,
+    fetchNetworkEnv,
+    fetchTasksList,
     handleHistoryItemClick,
   };
 }

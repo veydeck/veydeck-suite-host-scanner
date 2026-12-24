@@ -7,7 +7,7 @@ Veydeck 是一个可扩展的分布式 Linux 主机运维平台，用于统一�
 ## 镜像
 
 ```text
-veydeck/host-scanner:0.1.0-alpha.1
+veydeck/host-scanner:latest
 ```
 
 ## 运行示例
@@ -19,13 +19,13 @@ docker run --rm \
   --network veydeck-suite-network \
   --cap-add NET_RAW \
   -v veydeck-host-scanner-data:/data \
-  veydeck/host-scanner:0.1.0-alpha.1
+  veydeck/host-scanner:latest
 ```
 
 ## 本地构建
 
 ```bash
-./build-image.sh 0.1.0-alpha.1
+./build-image.sh latest
 ```
 
 本仓库只维护套件源码和 Docker 镜像。`.vsp` 套件交付包由 `veydeck-suites` 仓库统一维护和发布。

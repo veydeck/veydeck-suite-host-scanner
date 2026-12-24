@@ -1,6 +1,12 @@
 import type { zhCN } from "./zh-CN";
 
 export const enUS: typeof zhCN = {
+  retry: "Retry",
+  refresh: "Refresh",
+  loading: "Loading…",
+  close: "Close",
+  errorTitle: "Operation failed",
+  retryEnvironment: "Retry environment",
   deleteTaskFailed: "Delete task failed",
   hostIcmpOnlyNotice:
     "This host currently only responded to ICMP Ping discovery; no TCP service banners were found.",
@@ -59,11 +65,15 @@ export const enUS: typeof zhCN = {
   scanPorts: (ports: string) => `Ports: ${ports}`,
   scanTime: (time: string) => `Scan Time: ${time}`,
   foundAliveHosts: (count: number | string) =>
-    `Found <strong>${count}</strong> alive host${count === 1 ? "" : "s"}`,
+    `Found ${count} alive host${count === 1 ? "" : "s"}`,
   delete: "Delete",
   confirmDelete: "Confirm Delete",
-  confirmDeleteMessage:
-    "Are you sure you want to delete this scan task and its report? This action cannot be undone.",
+  confirmDeleteMessage: (name: string, time: string) =>
+    "Delete the task and report for " +
+    name +
+    " (" +
+    time +
+    ")? This cannot be undone.",
   cancel: "Cancel",
 
   // HostGridPanel.vue
@@ -81,9 +91,9 @@ export const enUS: typeof zhCN = {
   tcpModeLabel: "TCP Port Scan & Service Identification",
   icmpModeLabel: "ICMP Ping Active Host Discovery",
   tabRealtime: "Real-time Scan & Host Status",
-  fetchEnvFailed: "Failed to read network environment:",
-  fetchTasksFailed: "Failed to fetch task list:",
-  fetchTaskDetailFailed: "Failed to pull task details:",
+  fetchEnvFailed: "Failed to read network environment",
+  fetchTasksFailed: "Failed to fetch task list",
+  fetchTaskDetailFailed: "Failed to pull task details",
   parseSseError: "Failed to parse SSE data:",
   invalidCidrError:
     "Please enter a valid IPv4 CIDR, currently supporting /24 to /32.",

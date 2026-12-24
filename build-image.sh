@@ -4,7 +4,7 @@ set -euo pipefail
 
 # 构建主机扫描套件镜像。源码仓库只负责镜像制品，.vsp 交付包由 veydeck-suites 维护。
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="${1:-${RELEASE_VERSION:-0.1.0-alpha.2}}"
+VERSION="${1:-${RELEASE_VERSION:-0.1.0-alpha.3}}"
 IMAGE_REPOSITORY="${IMAGE_REPOSITORY:-veydeck/host-scanner}"
 IMAGE_NAME="$IMAGE_REPOSITORY:$VERSION"
 
