@@ -51,6 +51,7 @@ const {
   startScan,
   cancelScan,
   deleteTask,
+  isRunningTask,
   toasts,
   closeToast,
   notifyError,
@@ -72,6 +73,7 @@ const reducedMotion = ref(motionMedia.matches);
 const animateScan = computed(
   () =>
     isScanning.value &&
+    !isCanceling.value &&
     (animation.value === "on" ||
       (animation.value === "system" && !reducedMotion.value)),
 );
@@ -104,7 +106,16 @@ const taskStatus = computed(() => {
   if (initializing.value) return t.value.loading;
   if (isCanceling.value) return t.value.cancelingScan;
   if (isScanning.value) return t.value.legendScanning;
-  switch (selectedTask.value?.status) {
+  return taskStatusLabel(selectedTask.value?.status);
+});
+
+/** 实时概览和历史列表共用持久化状态的文案。 */
+function taskStatusLabel(status?: string) {
+  switch (status) {
+    case "canceling":
+      return t.value.cancelingScan;
+    case "scanning":
+      return t.value.legendScanning;
     case "completed":
       return t.value.completed;
     case "canceled":
@@ -114,7 +125,7 @@ const taskStatus = computed(() => {
     default:
       return t.value.waiting;
   }
-});
+}
 
 type WorkspacePanel = "hosts" | "report";
 const workspaceMedia = window.matchMedia(
@@ -158,7 +169,13 @@ const deleting = ref("");
 /** 固定确认时的报告，防止刷新后误删其他记录。 */
 async function handleConfirmDelete() {
   const task = deleteTarget.value;
-  if (!task || deleting.value) return;
+  if (
+    !task ||
+    deleting.value ||
+    isRunningTask(task) ||
+    currentTaskId.value === task.id
+  )
+    return;
   deleteTarget.value = null;
   deleting.value = task.id;
   try {
@@ -582,7 +599,9 @@ function portBannerText(port: PortScanDetail) {
                             : t.icmpModeLabel,
                         )
                       }}</span>
-                      <span>{{ t.scanPorts(task.ports) }}</span>
+                      <span v-if="task.scan_type === 'tcp'">{{
+                        t.scanPorts(task.ports)
+                      }}</span>
                       <span>{{
                         t.scanTime(new Date(task.created_at).toLocaleString())
                       }}</span>
@@ -590,13 +609,23 @@ function portBannerText(port: PortScanDetail) {
                   </button>
 
                   <div class="history-right">
+                    <span class="history-stat" data-slot="task-status">{{
+                      currentTaskId === task.id
+                        ? taskStatus
+                        : taskStatusLabel(task.status)
+                    }}</span>
                     <span class="history-stat">{{
                       t.foundAliveHosts(task.alive_hosts)
                     }}</span>
                     <VeyButton
                       data-ui="delete-history"
                       :loading="deleting === task.id"
-                      :disabled="!!deleting || !!openingTask"
+                      :disabled="
+                        !!deleting ||
+                        !!openingTask ||
+                        isRunningTask(task) ||
+                        currentTaskId === task.id
+                      "
                       type="danger"
                       size="small"
                       @click="deleteTarget = task"
@@ -1456,6 +1485,8 @@ body:has([data-page="host-scanner"]) .vl-toast-container {
 
 .history-right {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
   gap: var(--vdl-space-4);
 }
@@ -1469,6 +1500,17 @@ body:has([data-page="host-scanner"]) .vl-toast-container {
   .app-header {
     gap: var(--vdl-space-2);
     padding-inline: var(--vdl-space-3);
+  }
+
+  .history-item {
+    flex-wrap: wrap;
+  }
+  .history-left {
+    flex-basis: 240px;
+  }
+  .history-right {
+    margin-left: auto;
+    gap: var(--vdl-space-2);
   }
 
   .body-right .vl-tabs-nav {

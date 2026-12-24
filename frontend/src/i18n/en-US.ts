@@ -92,6 +92,9 @@ export const enUS: typeof zhCN = {
   cancel: "Cancel",
 
   // HostGridPanel.vue
+  legendUnscanned: "Not scanned",
+  legendUnknown: "Unknown",
+  reportRemoved: "The current task report was deleted.",
   legendIdle: "Idle",
   legendScanning: "Scanning",
   legendAliveNoPort: "Alive",

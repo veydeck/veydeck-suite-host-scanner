@@ -1,3 +1,4 @@
+//! 主机扫描套件入口及任务生命周期接口。
 mod audit;
 mod db;
 mod scan;
@@ -65,6 +66,7 @@ struct CreateScanResponse {
 struct TaskDetailResponse {
     task: db::ScanTask,
     results: Vec<db::HostScanResult>,
+    offline_hosts: Vec<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -99,6 +101,7 @@ async fn main() {
         Ok(_) => {}
         Err(e) => {
             tracing::error!(error = %e, "failed to mark interrupted scan tasks");
+            std::process::exit(1);
         }
     }
 
@@ -151,7 +154,7 @@ async fn shutdown_signal() {
         _ = terminate => {}
     }
 
-    scan::request_shutdown();
+    scan::request_shutdown().await;
     tracing::info!("host scanner shutting down");
 }
 
@@ -310,6 +313,9 @@ async fn create_scan_handler(
         .parse()
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid CIDR: {e}")))?;
 
+    if net.prefix_len() < 24 {
+        return Err((StatusCode::BAD_REQUEST, "仅允许 /24 至 /32".to_owned()));
+    }
     let total_hosts = net.hosts().count();
     if total_hosts == 0 {
         return Err((
@@ -335,12 +341,13 @@ async fn create_scan_handler(
     let timeout = payload.timeout.unwrap_or(1.0).clamp(0.1, 5.0);
     let max_concurrency = payload.max_concurrency.unwrap_or(64).clamp(1, 256);
 
-    // 生成任务ID
-    let task_id = format!(
-        "task_{}_{}",
-        chrono::Local::now().format("%Y%m%d%H%M%S"),
-        tokio::time::Instant::now().elapsed().as_micros() % 1000
-    );
+    let task_id = uuid::Uuid::now_v7().to_string();
+    let guard = scan::reserve(&task_id).ok_or_else(|| {
+        (
+            StatusCode::CONFLICT,
+            "已有活动任务或服务正在退出".to_string(),
+        )
+    })?;
 
     let new_task = db::ScanTask {
         id: task_id.clone(),
@@ -357,57 +364,62 @@ async fn create_scan_handler(
         completed_at: None,
     };
 
-    // 写入数据库
-    if let Err(error) = db::create_task(&pool, &new_task).await {
-        audit::emit(
-            audit::bind_context(
-                veydeck_suite_runtime::OperationEvent::builder(
-                    "scan_submitted",
-                    "提交扫描",
-                    "Submit scan",
-                    veydeck_suite_runtime::OperationOutcome::Failure,
-                    veydeck_suite_runtime::OperationImpact::Error,
-                ),
-                operation_context.as_deref(),
+    // HTTP 连接提前断开时也必须完成创建与后台任务的交接。
+    tokio::spawn(async move {
+        if let Err(error) = db::create_task(&pool, &new_task).await {
+            audit::emit(
+                audit::bind_context(
+                    veydeck_suite_runtime::OperationEvent::builder(
+                        "scan_submitted",
+                        "提交扫描",
+                        "Submit scan",
+                        veydeck_suite_runtime::OperationOutcome::Failure,
+                        veydeck_suite_runtime::OperationImpact::Error,
+                    ),
+                    operation_context.as_deref(),
+                )
+                .error("SCAN_CREATE_FAILED", error.to_string())
+                .build()
+                .expect("static scan audit event must be valid"),
             )
-            .error("SCAN_CREATE_FAILED", error.to_string())
-            .build()
-            .expect("static scan audit event must be valid"),
-        )
+            .await;
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to create scan task: {error}"),
+            ));
+        }
+
+        audit::emit(scan_audit_event(
+            "scan_submitted",
+            "提交扫描",
+            "Submit scan",
+            &new_task,
+            veydeck_suite_runtime::OperationOutcome::Success,
+            veydeck_suite_runtime::OperationImpact::Info,
+            operation_context.as_deref(),
+        ))
         .await;
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to create scan task: {error}"),
-        ));
-    }
 
-    audit::emit(scan_audit_event(
-        "scan_submitted",
-        "提交扫描",
-        "Submit scan",
-        &new_task,
-        veydeck_suite_runtime::OperationOutcome::Success,
-        veydeck_suite_runtime::OperationImpact::Info,
-        operation_context.as_deref(),
-    ))
-    .await;
+        // 后台异步起扫描
+        scan::start_background_scan(
+            scan::BackgroundScan {
+                task_id: task_id.clone(),
+                cidr: new_task.cidr,
+                net,
+                scan_type: new_task.scan_type,
+                ports: new_task.ports,
+                timeout_secs: new_task.timeout,
+                max_concurrency,
+                pool,
+                operation_context_id: operation_context,
+            },
+            guard,
+        );
 
-    // 注册进度广播接收通道
-    let _ = scan::register_progress_channel(&task_id);
-
-    // 后台异步起扫描
-    scan::start_background_scan(scan::BackgroundScan {
-        task_id: task_id.clone(),
-        cidr: new_task.cidr,
-        scan_type: new_task.scan_type,
-        ports: new_task.ports,
-        timeout_secs: new_task.timeout,
-        max_concurrency,
-        pool,
-        operation_context_id: operation_context,
-    });
-
-    Ok(Json(CreateScanResponse { task_id }))
+        Ok(Json(CreateScanResponse { task_id }))
+    })
+    .await
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
 }
 
 // 获取历史任务列表
@@ -428,26 +440,24 @@ async fn get_task_handler(
     Path(task_id): Path<String>,
     State(pool): State<SqlitePool>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let task = db::get_task(&pool, &task_id).await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to read scan task metadata: {e}"),
-        )
-    })?;
-
-    let task = match task {
-        Some(t) => t,
-        None => return Err((StatusCode::NOT_FOUND, "Scan task not found".to_string())),
-    };
-
-    let results = db::get_task_results(&pool, &task_id).await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to read scan report results: {e}"),
-        )
-    })?;
-
-    Ok(Json(TaskDetailResponse { task, results }))
+    let (task, records) = db::get_report(&pool, &task_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "Scan task not found".to_string()))?;
+    let mut results = Vec::new();
+    let mut offline_hosts = Vec::new();
+    for record in records {
+        if record.status == "offline" {
+            offline_hosts.push(record.host);
+        } else {
+            results.push(record);
+        }
+    }
+    Ok(Json(TaskDetailResponse {
+        task,
+        results,
+        offline_hosts,
+    }))
 }
 
 // 删除扫描报告
@@ -457,35 +467,38 @@ async fn delete_task_handler(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let operation_context = audit::operation_context(&headers);
-    let _ = scan::cancel_task(&task_id);
-    if let Err(error) = db::delete_task(&pool, &task_id).await {
-        audit::emit(
-            audit::bind_context(
-                veydeck_suite_runtime::OperationEvent::builder(
-                    "scan_deleted",
-                    "删除扫描",
-                    "Delete scan",
-                    veydeck_suite_runtime::OperationOutcome::Failure,
-                    veydeck_suite_runtime::OperationImpact::Error,
-                ),
-                operation_context.as_deref(),
+    match db::delete_task(&pool, &task_id).await {
+        Ok(true) => {}
+        Ok(false) => return Err((StatusCode::CONFLICT, "只能删除已结束的报告".to_string())),
+        Err(error) => {
+            audit::emit(
+                audit::bind_context(
+                    veydeck_suite_runtime::OperationEvent::builder(
+                        "scan_deleted",
+                        "删除扫描",
+                        "Delete scan",
+                        veydeck_suite_runtime::OperationOutcome::Failure,
+                        veydeck_suite_runtime::OperationImpact::Error,
+                    ),
+                    operation_context.as_deref(),
+                )
+                .target(veydeck_suite_runtime::OperationTarget {
+                    kind: "scan_task".to_string(),
+                    id: task_id.clone(),
+                    display_name: None,
+                    ownership: None,
+                })
+                .task_id(task_id.clone())
+                .error("SCAN_DELETE_FAILED", "Scan deletion failed")
+                .build()
+                .expect("static scan audit event must be valid"),
             )
-            .target(veydeck_suite_runtime::OperationTarget {
-                kind: "scan_task".to_string(),
-                id: task_id.clone(),
-                display_name: None,
-                ownership: None,
-            })
-            .task_id(task_id.clone())
-            .error("SCAN_DELETE_FAILED", "Scan deletion failed")
-            .build()
-            .expect("static scan audit event must be valid"),
-        )
-        .await;
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to delete scan task: {error}"),
-        ));
+            .await;
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to delete scan task: {error}"),
+            ));
+        }
     }
     audit::emit(
         audit::bind_context(
@@ -512,92 +525,33 @@ async fn delete_task_handler(
     Ok(StatusCode::NO_CONTENT)
 }
 
-// 取消运行中的扫描任务
+/// 停止请求可重复提交，只有后台完成清理和保存后才返回已停止。
 async fn cancel_task_handler(
     Path(task_id): Path<String>,
     State(pool): State<SqlitePool>,
-    headers: HeaderMap,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let operation_context = audit::operation_context(&headers);
-    let task = db::get_task(&pool, &task_id).await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to read task metadata: {}", e),
-        )
-    })?;
-
-    let task = match task {
-        Some(t) => t,
-        None => return Err((StatusCode::NOT_FOUND, "Scan task not found".to_string())),
-    };
-
-    if is_terminal_task_status(&task.status) {
-        return Ok(Json(CancelTaskResponse {
-            task_id,
-            status: task.status,
-        }));
-    }
-
-    if scan::cancel_task(&task_id) {
-        return Ok(Json(CancelTaskResponse {
-            task_id,
-            status: "canceling".to_string(),
-        }));
-    }
-
-    if let Err(error) = db::finish_task_with_progress(
-        &pool,
-        &task_id,
-        task.progress,
-        task.scanned_hosts,
-        "canceled",
-        &chrono::Local::now().to_rfc3339(),
-    )
+) -> Result<Json<CancelTaskResponse>, (StatusCode, String)> {
+    // 即使浏览器关闭，也不能在持久化意图和发送停止信号之间中断。
+    tokio::spawn(async move {
+        let notified = scan::cancel_task(&task_id);
+        let persisted = db::request_cancel(&pool, &task_id).await;
+        let mut status = persisted
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+            .ok_or((StatusCode::NOT_FOUND, "Scan task not found".to_string()))?;
+        if status == "canceling" && !notified {
+            // 仅修复没有执行者的异常记录，不能覆盖并发完成的终态。
+            db::fail_active(&pool, &task_id)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            status = db::get_task(&pool, &task_id)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .ok_or((StatusCode::NOT_FOUND, "Scan task not found".to_string()))?
+                .status;
+        }
+        Ok(Json(CancelTaskResponse { task_id, status }))
+    })
     .await
-    {
-        audit::emit(
-            audit::bind_context(
-                veydeck_suite_runtime::OperationEvent::builder(
-                    "scan_canceled",
-                    "取消扫描",
-                    "Cancel scan",
-                    veydeck_suite_runtime::OperationOutcome::Failure,
-                    veydeck_suite_runtime::OperationImpact::Error,
-                ),
-                operation_context.as_deref(),
-            )
-            .target(veydeck_suite_runtime::OperationTarget {
-                kind: "scan_task".to_string(),
-                id: task_id.clone(),
-                display_name: Some(task.cidr.clone()),
-                ownership: None,
-            })
-            .task_id(task_id.clone())
-            .error("SCAN_CANCEL_FAILED", "Scan cancellation failed")
-            .build()
-            .expect("static scan audit event must be valid"),
-        )
-        .await;
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to cancel scan task: {error}"),
-        ));
-    }
-    audit::emit(scan_audit_event(
-        "scan_canceled",
-        "取消扫描",
-        "Cancel scan",
-        &task,
-        veydeck_suite_runtime::OperationOutcome::Canceled,
-        veydeck_suite_runtime::OperationImpact::Info,
-        operation_context.as_deref(),
-    ))
-    .await;
-
-    Ok(Json(CancelTaskResponse {
-        task_id,
-        status: "canceled".to_string(),
-    }))
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
 }
 
 fn scan_audit_event(
@@ -654,14 +608,10 @@ async fn progress_handler(
     let task_finished = is_terminal_task_status(&task.status);
 
     // 优先回放任务事件历史，避免客户端在任务启动后建立 SSE 时丢失早期主机状态。
-    if let Some((history, rx)) = scan::subscribe_progress(&task_id) {
+    if !task_finished && let Some((history, rx)) = scan::subscribe_progress(&task_id) {
         let replay = stream::iter(history.into_iter().map(|update| {
             Ok::<Event, std::convert::Infallible>(Event::default().json_data(&update).unwrap())
         }));
-
-        if task_finished {
-            return Ok(Sse::new(replay.boxed()).keep_alive(KeepAlive::default()));
-        }
 
         let live = stream::unfold(rx, move |mut rx| async move {
             match rx.recv().await {
@@ -675,26 +625,7 @@ async fn progress_handler(
         return Ok(Sse::new(replay.chain(live).boxed()).keep_alive(KeepAlive::default()));
     }
 
-    // 已结束且事件历史已过期时，仍返回数据库中的最终状态。
-    if task_finished {
-        let ev = Event::default()
-            .json_data(scan::ScanProgressUpdate {
-                task_id: task.id,
-                progress: task.progress,
-                scanned_hosts: task.scanned_hosts,
-                total_hosts: task.total_hosts,
-                current_host: "finished".to_string(),
-                status: task.status,
-                host_status: None,
-                open_ports: Vec::new(),
-                host_result: None,
-            })
-            .unwrap();
-        let s = stream::once(async { Ok(ev) }).boxed();
-        return Ok(Sse::new(s).keep_alive(KeepAlive::default()));
-    }
-
-    // 运行中但信道异常缺失时返回数据库快照，前端可据此进入最终同步流程。
+    // 任务已结束或订阅通道已经关闭时，从数据库返回最后一次提交的状态。
     let event = Event::default()
         .json_data(scan::ScanProgressUpdate {
             task_id: task.id,

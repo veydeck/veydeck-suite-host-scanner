@@ -22,6 +22,13 @@ export interface ScanTask {
   completed_at: string | null;
 }
 
+/** 未响应地址单独保存，不混入存活资产报告。 */
+export interface TaskReport {
+  task: ScanTask;
+  results: HostScanResult[];
+  offline_hosts: string[];
+}
+
 export interface PortScanDetail {
   port: number;
   status: "open" | "closed";
@@ -51,7 +58,9 @@ export type HostVisualState =
   | "scanning"
   | "alive-no-port"
   | "alive-with-port"
-  | "offline";
+  | "offline"
+  | "unscanned"
+  | "unknown";
 
 export interface HostState {
   status: HostVisualState;

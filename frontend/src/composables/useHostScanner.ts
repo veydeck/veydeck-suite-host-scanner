@@ -17,6 +17,7 @@ import type {
   ScanProgressHostResult,
   ScanProgressUpdate,
   ScanTask,
+  TaskReport,
 } from "@/types/scanner";
 
 /**
@@ -128,8 +129,10 @@ export function useHostScanner() {
   let sse: EventSource | null = null;
   let scanStartedAt = 0;
   const apiBase = "api";
-  const completedTaskId = ref<string | null>(null);
-  const completedDuration = ref(0);
+  let syncTimer: number | undefined;
+  let syncing: string | null = null;
+  let syncFailed = false;
+  const lifetime = new AbortController();
   const hostVisualStates = new Set<HostVisualState>([
     "pending",
     "scanning",
@@ -139,7 +142,7 @@ export function useHostScanner() {
   ]);
 
   function isRunningTask(task: ScanTask) {
-    return task.status === "pending" || task.status === "scanning";
+    return ["pending", "scanning", "canceling"].includes(task.status);
   }
 
   function isTerminalTaskStatus(status: string) {
@@ -308,7 +311,10 @@ export function useHostScanner() {
     const request = ++listRequest;
     loadingHistory.value = true;
     try {
-      const { data } = await axios.get<ScanTask[]>(`${apiBase}/tasks`);
+      const { data } = await axios.get<ScanTask[]>(`${apiBase}/tasks`, {
+        signal: lifetime.signal,
+        timeout: 10000,
+      });
       if (disposed || request !== listRequest) return [];
       tasksList.value = data;
       historyFailed.value = false;
@@ -324,60 +330,80 @@ export function useHostScanner() {
     }
   }
 
-  /**
-   * @description 读取扫描任务详情并恢复主机状态网格。
-   */
-  async function fetchTaskDetail(
-    taskId: string,
-    options: { markUnknownOffline?: boolean; fromHistory?: boolean } = {},
-  ): Promise<ScanTask | null> {
-    try {
-      const markUnknownOffline = options.markUnknownOffline ?? true;
-      const { data } = await axios.get<{
-        task: ScanTask;
-        results: HostScanResult[];
-      }>(`${apiBase}/tasks/${taskId}`);
-      if (
-        disposed ||
-        (options.fromHistory &&
-          (activeTab.value !== "history" ||
-            isScanning.value ||
-            openingTask.value !== taskId))
-      )
-        return null;
-      selectedTask.value = data.task;
-      currentResults.value = data.results.map((result) => {
-        let parsedPorts: PortScanDetail[] = [];
-        try {
-          parsedPorts = JSON.parse(result.ports);
-        } catch {
-          parsedPorts = [];
-        }
-        return { ...result, parsedPorts, expanded: false };
-      });
+  /** 读取和应用分离，调用者确认任务仍匹配后才允许更新界面。 */
+  async function readReport(id: string): Promise<TaskReport> {
+    const { data } = await axios.get<TaskReport>(`${apiBase}/tasks/${id}`, {
+      signal: lifetime.signal,
+      timeout: 10000,
+    });
+    if (data.task.id !== id) throw new Error(t.value.fetchTaskDetailFailed);
+    return data;
+  }
 
-      const hosts = parseCidr(data.task.cidr);
-      ipList.value = hosts;
-      Object.keys(ipStates).forEach((ip) => delete ipStates[ip]);
-      hosts.forEach((ip) => {
-        ipStates[ip] = { status: markUnknownOffline ? "offline" : "pending" };
-      });
-      currentResults.value.forEach((result) => {
-        if (!ipStates[result.host]) return;
-        const openPorts =
-          result.parsedPorts
-            ?.filter((port) => port.status === "open")
-            .map((port) => port.port) ?? [];
-        ipStates[result.host] = {
-          status: openPorts.length > 0 ? "alive-with-port" : "alive-no-port",
-          ports: openPorts,
-        };
-      });
-      return data.task;
-    } catch {
-      notifyError(t.value.fetchTaskDetailFailed);
-      return null;
+  /** 对旧的部分报告保留未知状态，不把未确认的地址推断为无响应。 */
+  function applyReport({ task, results, offline_hosts }: TaskReport) {
+    const sameTask =
+      currentTaskId.value === task.id || selectedTask.value?.id === task.id;
+    const expanded = new Set(
+      sameTask
+        ? currentResults.value
+            .filter((item) => item.expanded)
+            .map((item) => item.host)
+        : [],
+    );
+    const records = results.map((result) => {
+      let parsedPorts: PortScanDetail[] = [];
+      try {
+        const parsed = JSON.parse(result.ports);
+        if (Array.isArray(parsed)) parsedPorts = parsed;
+      } catch {
+        /* 无法解析的历史记录仍保留主机摘要。 */
+      }
+      return { ...result, parsedPorts, expanded: expanded.has(result.host) };
+    });
+    const hosts = parseCidr(task.cidr);
+    const offline = new Set(offline_hosts);
+    const confirmed = new Set([
+      ...offline,
+      ...records.map((item) => item.host),
+    ]);
+    const missing: HostVisualState = isRunningTask(task)
+      ? "pending"
+      : task.scanned_hosts === task.total_hosts
+        ? "offline"
+        : confirmed.size === task.scanned_hosts
+          ? "unscanned"
+          : "unknown";
+    const states: Record<string, HostState> = {};
+    for (const ip of hosts) {
+      // 同一任务的持久化快照只包含已完成的地址，不能抹掉仍在执行的卡片。
+      const inFlight =
+        sameTask &&
+        missing === "pending" &&
+        ipStates[ip]?.status === "scanning";
+      states[ip] = {
+        status: offline.has(ip) ? "offline" : inFlight ? "scanning" : missing,
+      };
     }
+    for (const result of records) {
+      if (!states[result.host]) continue;
+      const ports = result.parsedPorts
+        .filter((port) => port.status === "open")
+        .map((port) => port.port);
+      states[result.host] = {
+        status: ports.length ? "alive-with-port" : "alive-no-port",
+        ports,
+      };
+    }
+    selectedTask.value = task;
+    scanProgress.value = task.progress;
+    scannedHosts.value = task.scanned_hosts;
+    totalHosts.value = task.total_hosts;
+    ipList.value = hosts;
+    currentResults.value = records;
+    for (const ip of Object.keys(ipStates))
+      if (!states[ip]) delete ipStates[ip];
+    Object.assign(ipStates, states);
   }
 
   function startScanTimer(startedAt: number) {
@@ -400,7 +426,11 @@ export function useHostScanner() {
     startScanTimer(performanceStartedAt);
   }
 
-  function applyRunningTaskSnapshot(task: ScanTask) {
+  /** 恢复时先绑定任务，再连接进度流，保留服务端停止意图。 */
+  async function restoreRunningTask(tasks: ScanTask[]) {
+    const task = tasks.find(isRunningTask);
+    if (!task || disposed || isScanning.value) return;
+    if (selectedTask.value?.id !== task.id) currentResults.value = [];
     restoredTask.value = task;
     currentTaskId.value = task.id;
     selectedTask.value = task;
@@ -409,73 +439,104 @@ export function useHostScanner() {
     totalHosts.value = task.total_hosts;
     currentHost.value = "";
     isScanning.value = true;
-    isCanceling.value = false;
-    configError.value = "";
-    completedTaskId.value = null;
-    completedDuration.value = 0;
+    isCanceling.value = task.status === "canceling";
     activeTab.value = "realtime";
     startRestoredScanTimer(task);
-    connectSse(task.id);
-  }
-
-  async function restoreRunningTask(tasks: ScanTask[]) {
-    const runningTask = tasks.find(isRunningTask);
-    if (!runningTask) return;
-
-    const task = await fetchTaskDetail(runningTask.id, {
-      markUnknownOffline: false,
-    });
-    if (!task) return;
-    if (!isRunningTask(task)) {
-      await completeScanFlow(task.id);
-      return;
+    try {
+      const report = await readReport(task.id);
+      if (!isCurrent(task.id)) return;
+      if (isTerminalTaskStatus(report.task.status)) {
+        finishReport(report);
+        return;
+      }
+      applyReport(report);
+      isCanceling.value ||= report.task.status === "canceling";
+    } catch {
+      if (!isCurrent(task.id)) return;
+      syncFailed = true;
+      notifyError(t.value.fetchTaskDetailFailed);
+      applyReport({ task, results: [], offline_hosts: [] });
+      scheduleSync(task.id);
     }
-
-    applyRunningTaskSnapshot(task);
+    connectSse(task.id);
+    if (isCanceling.value) scheduleSync(task.id);
   }
 
-  /**
-   * @description 关闭进度通道并同步任务最终状态。
-   */
-  async function completeScanFlow(taskId: string) {
+  /** 所有异步回调都以任务身份和窗口生命周期为边界。 */
+  function isCurrent(id: string) {
+    return !disposed && currentTaskId.value === id && isScanning.value;
+  }
+
+  /** 关闭本次任务独有的事件订阅、计时器和待执行的确认请求。 */
+  function closeSession() {
+    window.clearTimeout(syncTimer);
+    syncTimer = undefined;
+    syncFailed = false;
+    syncing = null;
     sse?.close();
     sse = null;
-    if (timerInterval !== null) {
-      window.clearInterval(timerInterval);
-      timerInterval = null;
-    }
-    if (scanStartedAt > 0) {
-      completedTaskId.value = taskId;
-      completedDuration.value = Math.max(
-        0.1,
-        Number(((performance.now() - scanStartedAt) / 1000).toFixed(1)),
-      );
-    }
-    await fetchTaskDetail(taskId);
-    await fetchTasksList();
-    isScanning.value = false;
-    restoredTask.value = null;
-    isCanceling.value = false;
+    if (timerInterval !== null) window.clearInterval(timerInterval);
+    timerInterval = null;
     currentTaskId.value = null;
+    restoredTask.value = null;
+    isScanning.value = false;
+    isCanceling.value = false;
   }
 
-  /**
-   * @description SSE 异常关闭时同步后端最终状态，避免把临时断流误判为扫描结束。
-   */
-  async function syncFinalTaskState(taskId: string) {
-    const task = await fetchTaskDetail(taskId, { markUnknownOffline: false });
-    if (!task) return;
-    if (isTerminalTaskStatus(task.status)) {
-      await completeScanFlow(taskId);
-      return;
+  /** 终态详情已随本次查询返回，无需再次请求或等待整个历史列表刷新。 */
+  function finishReport(report: TaskReport) {
+    if (!isCurrent(report.task.id)) return;
+    applyReport(report);
+    tasksList.value = tasksList.value.map((item) =>
+      item.id === report.task.id ? report.task : item,
+    );
+    closeSession();
+    void fetchTasksList();
+  }
+
+  /** 多个停止或断线事件只保留一个重试定时器。 */
+  function scheduleSync(id: string) {
+    if (!isCurrent(id) || syncTimer !== undefined) return;
+    syncTimer = window.setTimeout(() => {
+      syncTimer = undefined;
+      void syncFinalTaskState(id);
+    }, 1200);
+  }
+
+  /** 事件流和停止请求共用一个在途查询。运行中快照不覆盖更新的实时网格。 */
+  async function syncFinalTaskState(id: string) {
+    if (!isCurrent(id) || syncing === id) return;
+    window.clearTimeout(syncTimer);
+    syncTimer = undefined;
+    syncing = id;
+    try {
+      const report = await readReport(id);
+      if (!isCurrent(id)) return;
+      syncFailed = false;
+      if (isTerminalTaskStatus(report.task.status)) {
+        finishReport(report);
+        return;
+      }
+      if (report.task.scanned_hosts >= scannedHosts.value) applyReport(report);
+      isCanceling.value ||= report.task.status === "canceling";
+    } catch (error) {
+      if (!isCurrent(id)) return;
+      if (axios.isAxiosError(error) && error.response?.status === 404) {
+        closeSession();
+        selectedTask.value = null;
+        currentResults.value = [];
+        initIpGrid();
+        void fetchTasksList();
+        notifyError(t.value.reportRemoved);
+        return;
+      }
+      if (!syncFailed) notifyError(t.value.fetchTaskDetailFailed);
+      syncFailed = true;
+    } finally {
+      if (syncing === id) syncing = null;
     }
-    if (currentTaskId.value === taskId && isScanning.value) {
-      window.setTimeout(() => {
-        if (currentTaskId.value === taskId && isScanning.value) {
-          void syncFinalTaskState(taskId);
-        }
-      }, 1200);
-    }
+    if (syncFailed || isCanceling.value || sse?.readyState !== EventSource.OPEN)
+      scheduleSync(id);
   }
 
   /**
@@ -513,10 +574,33 @@ export function useHostScanner() {
    */
   function connectSse(taskId: string) {
     sse?.close();
-    sse = new EventSource(`${apiBase}/tasks/${taskId}/progress`);
-    sse.onmessage = (event) => {
+    const source = new EventSource(`${apiBase}/tasks/${taskId}/progress`);
+    sse = source;
+    // 原生重连成功后停止断线轮询，停止确认与失败重试仍需继续。
+    source.onopen = () => {
+      if (
+        sse !== source ||
+        !isCurrent(taskId) ||
+        isCanceling.value ||
+        syncFailed
+      )
+        return;
+      window.clearTimeout(syncTimer);
+      syncTimer = undefined;
+    };
+    source.onmessage = (event) => {
+      if (!isCurrent(taskId) || sse !== source) return;
       try {
         const update = JSON.parse(event.data) as ScanProgressUpdate;
+        if (update.task_id !== taskId) return;
+        if (isTerminalTaskStatus(update.status)) {
+          source.close();
+          sse = null;
+          void syncFinalTaskState(taskId);
+          return;
+        }
+        // 断线重放不能倒退计数，已经完成的卡片也不能回到扫描中。
+        if (update.scanned_hosts < scannedHosts.value) return;
         scanProgress.value = update.progress;
         scannedHosts.value = update.scanned_hosts;
         totalHosts.value = update.total_hosts;
@@ -524,7 +608,11 @@ export function useHostScanner() {
         if (update.current_host && update.current_host !== "finished") {
           const state = ipStates[update.current_host];
           const hostStatus = normalizeHostStatus(update.host_status);
-          if (state && hostStatus) {
+          if (
+            state &&
+            hostStatus &&
+            (hostStatus !== "scanning" || state.status === "pending")
+          ) {
             ipStates[update.current_host] = {
               status: hostStatus,
               ports: update.open_ports,
@@ -534,15 +622,12 @@ export function useHostScanner() {
         if (update.host_result) {
           upsertProgressHostResult(update.task_id, update.host_result);
         }
-        if (isTerminalTaskStatus(update.status)) {
-          void completeScanFlow(taskId);
-        }
       } catch (error) {
         console.error(t.value.parseSseError, error);
       }
     };
-    sse.onerror = () => {
-      void syncFinalTaskState(taskId);
+    source.onerror = () => {
+      if (sse === source) void syncFinalTaskState(taskId);
     };
   }
 
@@ -568,8 +653,6 @@ export function useHostScanner() {
     currentResults.value = [];
     selectedTask.value = null;
     scanDuration.value = 0;
-    completedTaskId.value = null;
-    completedDuration.value = 0;
     activeTab.value = "realtime";
     initIpGrid();
 
@@ -579,6 +662,7 @@ export function useHostScanner() {
       const { data } = await axios.post<{ taskId: string }>(`${apiBase}/scan`, {
         ...preferences.value,
       });
+      if (disposed) return;
       currentTaskId.value = data.taskId;
       connectSse(data.taskId);
     } catch (error) {
@@ -590,6 +674,13 @@ export function useHostScanner() {
       scanStartedAt = 0;
       const message = getRequestErrorMessage(error);
       notifyError(message || t.value.startScanFailed);
+      if (
+        !disposed &&
+        axios.isAxiosError(error) &&
+        error.response?.status === 409
+      ) {
+        await restoreRunningTask(await fetchTasksList());
+      }
     }
   }
 
@@ -603,14 +694,18 @@ export function useHostScanner() {
     isCanceling.value = true;
     configError.value = "";
     try {
-      await axios.post(`${apiBase}/tasks/${taskId}/cancel`);
-      window.setTimeout(() => {
-        if (currentTaskId.value === taskId && isScanning.value) {
-          void syncFinalTaskState(taskId);
-        }
-      }, 1200);
+      const { data } = await axios.post<{ status: string }>(
+        `${apiBase}/tasks/${taskId}/cancel`,
+        undefined,
+        { timeout: 10000 },
+      );
+      if (!isCurrent(taskId)) return;
+      if (isTerminalTaskStatus(data.status)) void syncFinalTaskState(taskId);
+      else scheduleSync(taskId);
     } catch (error) {
+      if (!isCurrent(taskId)) return;
       isCanceling.value = false;
+      void syncFinalTaskState(taskId);
       const message = getRequestErrorMessage(error);
       notifyError(message || t.value.cancelScanFailed);
     }
@@ -620,17 +715,9 @@ export function useHostScanner() {
    * @description 删除历史任务及其扫描结果。
    */
   async function deleteTask(taskId: string) {
+    if (currentTaskId.value === taskId) return;
     await axios.delete(`${apiBase}/tasks/${taskId}`);
     if (selectedTask.value?.id === taskId) {
-      sse?.close();
-      sse = null;
-      if (timerInterval !== null) {
-        window.clearInterval(timerInterval);
-        timerInterval = null;
-      }
-      isScanning.value = false;
-      isCanceling.value = false;
-      currentTaskId.value = null;
       selectedTask.value = null;
       currentResults.value = [];
       initIpGrid();
@@ -690,9 +777,6 @@ export function useHostScanner() {
   const totalTime = computed(() => {
     const task = selectedTask.value;
     if (!task) return 0;
-    if (task.id === completedTaskId.value && completedDuration.value > 0) {
-      return completedDuration.value;
-    }
     if (task.id === currentTaskId.value && scanDuration.value > 0)
       return scanDuration.value;
     const startedAt = parseDateTime(task.created_at);
@@ -705,7 +789,7 @@ export function useHostScanner() {
         ),
       );
     }
-    return task.timeout;
+    return 0;
   });
 
   /** 只在成功取回所选报告后离开历史列表，不覆盖正在显示的实时任务。 */
@@ -713,8 +797,22 @@ export function useHostScanner() {
     if (openingTask.value || isScanning.value) return;
     openingTask.value = taskId;
     try {
-      const task = await fetchTaskDetail(taskId, { fromHistory: true });
-      if (task) activeTab.value = "realtime";
+      const report = await readReport(taskId);
+      if (
+        disposed ||
+        activeTab.value !== "history" ||
+        isScanning.value ||
+        openingTask.value !== taskId
+      )
+        return;
+      if (isRunningTask(report.task)) {
+        await restoreRunningTask([report.task]);
+        return;
+      }
+      applyReport(report);
+      activeTab.value = "realtime";
+    } catch {
+      notifyError(t.value.fetchTaskDetailFailed);
     } finally {
       openingTask.value = "";
     }
@@ -734,8 +832,8 @@ export function useHostScanner() {
     disposed = true;
     for (const timer of toastTimers.values()) window.clearTimeout(timer);
     toastTimers.clear();
-    sse?.close();
-    if (timerInterval !== null) window.clearInterval(timerInterval);
+    lifetime.abort();
+    closeSession();
   });
 
   return {
@@ -771,6 +869,7 @@ export function useHostScanner() {
     startScan,
     cancelScan,
     deleteTask,
+    isRunningTask,
     toasts,
     closeToast,
     notifyError,

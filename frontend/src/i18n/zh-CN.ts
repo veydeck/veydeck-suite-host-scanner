@@ -80,6 +80,9 @@ export const zhCN = {
   cancel: "取消",
 
   // HostGridPanel.vue
+  legendUnscanned: "未扫描",
+  legendUnknown: "未知",
+  reportRemoved: "当前任务报告已被删除。",
   legendIdle: "空闲",
   legendScanning: "扫描中",
   legendAliveNoPort: "存活",

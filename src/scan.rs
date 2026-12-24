@@ -1,8 +1,5 @@
-use crate::db::{
-    HostScanResult, complete_task, finish_task_with_progress, insert_scan_results,
-    update_task_progress,
-};
-use futures_util::stream::{FuturesUnordered, StreamExt};
+//! 管理任务停止、结果提交和进度通知，确保释放活动作业后再确认终态。
+use crate::db::{self, HostScanResult};
 use ipnet::Ipv4Net;
 use serde::Serialize;
 use sqlx::SqlitePool;
@@ -13,6 +10,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, broadcast, watch};
+use tokio::task::JoinSet;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ScanProgressUpdate {
@@ -49,38 +47,96 @@ struct ProgressChannel {
 
 // 全局任务进度广播信道与短期事件历史。
 type BroadcastMap = Mutex<HashMap<String, ProgressChannel>>;
-type CancelMap = Mutex<HashMap<String, watch::Sender<bool>>>;
 static PROGRESS_CHANNELS: OnceLock<BroadcastMap> = OnceLock::new();
-static TASK_CANCEL_SIGNALS: OnceLock<CancelMap> = OnceLock::new();
-static SHUTDOWN_SIGNAL: OnceLock<watch::Sender<bool>> = OnceLock::new();
-const DB_RESULT_FLUSH_BATCH_SIZE: usize = 32;
-const DB_PROGRESS_FLUSH_INTERVAL: i32 = 8;
+const DB_PROGRESS_FLUSH_INTERVAL: usize = 8;
+
+/// 单个套件实例只接收一个活动任务，关停后不再接收新任务。
+#[derive(Default)]
+struct Registry {
+    closing: bool,
+    active: Option<(String, watch::Sender<Stop>)>,
+}
+static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
+    closing: false,
+    active: None,
+});
+
+/// 服务退出与用户主动停止必须分别记录。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stop {
+    Running,
+    Cancel,
+    Shutdown,
+}
+
+/// 自创建前持有至后台任务写完终态，错误返回时自动释放名额。
+pub struct TaskGuard {
+    stop: watch::Receiver<Stop>,
+}
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        REGISTRY.lock().unwrap().active = None;
+    }
+}
+
+/// 先注册取消通道，再让任务对外可见。
+pub fn reserve(id: &str) -> Option<TaskGuard> {
+    let mut registry = REGISTRY.lock().unwrap();
+    if registry.closing || registry.active.is_some() {
+        return None;
+    }
+    let (sender, stop) = watch::channel(Stop::Running);
+    registry.active = Some((id.to_owned(), sender));
+    Some(TaskGuard { stop })
+}
+
+/// 通知后台终止并等待资源回收和事务提交，超时后由下次启动恢复。
+pub async fn request_shutdown() {
+    let sender = {
+        let mut registry = REGISTRY.lock().unwrap();
+        registry.closing = true;
+        registry.active.as_ref().map(|(_, sender)| sender.clone())
+    };
+    if let Some(sender) = sender {
+        sender.send_if_modified(|reason| {
+            if *reason != Stop::Running {
+                return false;
+            }
+            *reason = Stop::Shutdown;
+            true
+        });
+        if tokio::time::timeout(Duration::from_secs(6), sender.closed())
+            .await
+            .is_err()
+        {
+            tracing::error!("等待任务终止超时");
+        }
+    }
+    get_progress_channels().lock().unwrap().clear();
+}
+
+/// 只通知当前任务，不允许迟到的请求影响下一个任务。
+pub fn cancel_task(task_id: &str) -> bool {
+    let registry = REGISTRY.lock().unwrap();
+    let Some((id, sender)) = &registry.active else {
+        return false;
+    };
+    if id != task_id {
+        return false;
+    }
+    sender.send_if_modified(|reason| {
+        if *reason != Stop::Running {
+            return false;
+        }
+        *reason = Stop::Cancel;
+        true
+    });
+    true
+}
 
 fn get_progress_channels() -> &'static BroadcastMap {
     PROGRESS_CHANNELS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn get_cancel_signals() -> &'static CancelMap {
-    TASK_CANCEL_SIGNALS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn shutdown_sender() -> &'static watch::Sender<bool> {
-    SHUTDOWN_SIGNAL.get_or_init(|| {
-        let (sender, _) = watch::channel(false);
-        sender
-    })
-}
-
-pub fn subscribe_shutdown() -> watch::Receiver<bool> {
-    shutdown_sender().subscribe()
-}
-
-pub fn request_shutdown() {
-    let _ = shutdown_sender().send(true);
-    let mut map = get_progress_channels().lock().unwrap();
-    map.clear();
-    let mut cancel_map = get_cancel_signals().lock().unwrap();
-    cancel_map.clear();
 }
 
 pub fn subscribe_progress(
@@ -94,9 +150,9 @@ pub fn subscribe_progress(
         .map(|channel| (channel.history.clone(), channel.sender.subscribe()))
 }
 
-pub fn register_progress_channel(task_id: &str) -> broadcast::Receiver<ScanProgressUpdate> {
+fn register_progress_channel(task_id: &str) {
     let mut map = get_progress_channels().lock().unwrap();
-    let (tx, rx) = broadcast::channel(100);
+    let (tx, _) = broadcast::channel(100);
     map.insert(
         task_id.to_string(),
         ProgressChannel {
@@ -104,31 +160,10 @@ pub fn register_progress_channel(task_id: &str) -> broadcast::Receiver<ScanProgr
             history: Vec::new(),
         },
     );
-    rx
 }
 
-pub fn remove_progress_channel(task_id: &str) {
+fn remove_progress_channel(task_id: &str) {
     let mut map = get_progress_channels().lock().unwrap();
-    map.remove(task_id);
-}
-
-pub fn cancel_task(task_id: &str) -> bool {
-    let map = get_cancel_signals().lock().unwrap();
-    let Some(sender) = map.get(task_id) else {
-        return false;
-    };
-    sender.send(true).is_ok()
-}
-
-fn register_cancel_signal(task_id: &str) -> watch::Receiver<bool> {
-    let mut map = get_cancel_signals().lock().unwrap();
-    let (sender, receiver) = watch::channel(false);
-    map.insert(task_id.to_string(), sender);
-    receiver
-}
-
-fn remove_cancel_signal(task_id: &str) {
-    let mut map = get_cancel_signals().lock().unwrap();
     map.remove(task_id);
 }
 
@@ -144,10 +179,26 @@ fn publish_progress(task_id: &str, update: ScanProgressUpdate) {
     let _ = channel.sender.send(update);
 }
 
-// 高性能并发扫描逻辑
+/// 即使任务所有者正在等待数据库，也让在途工作独立响应停止信号。
+async fn until_stopped<T>(
+    mut stop: watch::Receiver<Stop>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    if *stop.borrow() != Stop::Running {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        _ = stop.changed() => None,
+        value = work => Some(value),
+    }
+}
+
+/// 已校验的请求及其持久化上下文。
 pub struct BackgroundScan {
     pub task_id: String,
     pub cidr: String,
+    pub net: Ipv4Net,
     pub scan_type: String,
     pub ports: String,
     pub timeout_secs: f64,
@@ -156,10 +207,12 @@ pub struct BackgroundScan {
     pub operation_context_id: Option<String>,
 }
 
-pub fn start_background_scan(request: BackgroundScan) {
+/// 任务退出前撤销未完成的子任务，只提交已确认返回的结果。
+pub fn start_background_scan(request: BackgroundScan, mut guard: TaskGuard) {
     let BackgroundScan {
         task_id,
         cidr,
+        net,
         scan_type,
         ports: ports_str,
         timeout_secs,
@@ -167,63 +220,10 @@ pub fn start_background_scan(request: BackgroundScan) {
         pool,
         operation_context_id,
     } = request;
-    let cancel = register_cancel_signal(&task_id);
+    register_progress_channel(&task_id);
     tokio::spawn(async move {
-        let channel_exists = {
-            let map = get_progress_channels().lock().unwrap();
-            map.contains_key(&task_id)
-        };
-        if !channel_exists {
-            remove_cancel_signal(&task_id);
-            return;
-        }
-
-        // 解析网段
-        let net: Ipv4Net = match cidr.parse() {
-            Ok(n) => n,
-            Err(_) => {
-                let _ = complete_task(
-                    &pool,
-                    &task_id,
-                    "failed",
-                    &chrono::Local::now().to_rfc3339(),
-                )
-                .await;
-                emit_terminal_audit(
-                    &task_id,
-                    &cidr,
-                    "failed",
-                    0,
-                    operation_context_id.as_deref(),
-                )
-                .await;
-                remove_cancel_signal(&task_id);
-                return;
-            }
-        };
-
         let hosts: Vec<Ipv4Addr> = net.hosts().collect();
         let total_hosts = hosts.len();
-
-        if total_hosts == 0 {
-            let _ = complete_task(
-                &pool,
-                &task_id,
-                "completed",
-                &chrono::Local::now().to_rfc3339(),
-            )
-            .await;
-            emit_terminal_audit(
-                &task_id,
-                &cidr,
-                "completed",
-                0,
-                operation_context_id.as_deref(),
-            )
-            .await;
-            remove_cancel_signal(&task_id);
-            return;
-        }
 
         // 解析端口列表
         let ports: Vec<u16> = ports_str
@@ -235,19 +235,17 @@ pub fn start_background_scan(request: BackgroundScan) {
 
         // 使用信号量限制最大并发率
         let semaphore = Arc::new(Semaphore::new(max_concurrency));
-        let pool = Arc::new(pool);
         let scan_type = Arc::new(scan_type);
         let ports = Arc::new(ports);
 
         let mut scanned_count = 0;
-        let mut last_progress_flush_scanned = 0;
+        let mut failed = false;
         let mut pending_results: Vec<HostScanResult> = Vec::new();
         let mut hosts = hosts.into_iter();
-        let mut running = FuturesUnordered::new();
-        let shutdown = subscribe_shutdown();
+        let mut running = JoinSet::new();
 
         loop {
-            while running.len() < max_concurrency && !is_stop_requested(&shutdown, &cancel) {
+            while running.len() < max_concurrency && *guard.stop.borrow() == Stop::Running {
                 let Some(host) = hosts.next() else {
                     break;
                 };
@@ -272,23 +270,30 @@ pub fn start_background_scan(request: BackgroundScan) {
                     },
                 );
 
-                running.push(tokio::spawn(async move {
+                let stop = guard.stop.clone();
+                running.spawn(async move {
                     let _permit = sem.acquire().await.ok()?;
-                    let result =
-                        scan_single_host(&host_str, &scan_type, &ports, timeout_secs).await;
+                    let result = until_stopped(
+                        stop,
+                        scan_single_host(&host_str, &scan_type, &ports, timeout_secs),
+                    )
+                    .await?;
                     Some((host_str, result))
-                }));
+                });
             }
 
             if running.is_empty() {
                 break;
             }
 
-            let Some(joined) = running.next().await else {
-                break;
+            let joined = tokio::select! {
+                biased;
+                _ = guard.stop.changed() => break,
+                joined = running.join_next() => joined,
             };
-            let Ok(Some((host_str, result))) = joined else {
-                continue;
+            let Some(Ok(Some((host_str, result)))) = joined else {
+                failed = *guard.stop.borrow() == Stop::Running;
+                break;
             };
             let (host_status, open_ports) = match &result {
                 Some(result) => {
@@ -318,30 +323,37 @@ pub fn start_background_scan(request: BackgroundScan) {
                     ports: serde_json::to_string(&r.ports).unwrap_or_default(),
                     detail: r.detail.clone(),
                 });
-                if pending_results.len() >= DB_RESULT_FLUSH_BATCH_SIZE {
-                    flush_scan_results(&pool, &mut pending_results).await;
-                }
+            } else {
+                // 仅记录已经返回的无响应地址，未执行或被中断的地址不产生结果。
+                pending_results.push(HostScanResult {
+                    id: 0,
+                    task_id: task_id.clone(),
+                    host: host_str.clone(),
+                    status: "offline".into(),
+                    ports: "[]".into(),
+                    detail: String::new(),
+                });
             }
 
             scanned_count += 1;
-            let progress = ((scanned_count as f32 / total_hosts as f32) * 100.0) as i32;
-            if should_flush_task_progress(
-                scanned_count,
-                total_hosts as i32,
-                last_progress_flush_scanned,
-            ) {
-                if let Err(err) =
-                    update_task_progress(&pool, &task_id, progress, scanned_count, "scanning").await
+            let progress = scanned_count * 100 / total_hosts as i32;
+            if pending_results.len() >= DB_PROGRESS_FLUSH_INTERVAL
+                && scanned_count < total_hosts as i32
+            {
+                match db::checkpoint(&pool, &task_id, scanned_count, "scanning", &pending_results)
+                    .await
                 {
-                    tracing::error!(
-                        error = %err,
-                        task_id = %task_id,
-                        progress,
-                        scanned_hosts = scanned_count,
-                        "failed to update scan progress"
-                    );
-                } else {
-                    last_progress_flush_scanned = scanned_count;
+                    Ok(status) => {
+                        pending_results.clear();
+                        if status == "canceling" {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, %task_id, "进度写入失败，停止任务");
+                        failed = true;
+                        break;
+                    }
                 }
             }
 
@@ -361,46 +373,38 @@ pub fn start_background_scan(request: BackgroundScan) {
             );
         }
 
-        flush_scan_results(&pool, &mut pending_results).await;
-
+        running.shutdown().await;
         let total = total_hosts as i32;
-        let is_canceled = *cancel.borrow();
-        let final_status = if is_canceled { "canceled" } else { "completed" };
-        let final_progress = if is_canceled {
-            ((scanned_count as f32 / total_hosts as f32) * 100.0) as i32
-        } else {
-            100
-        };
-        let final_scanned_hosts = if is_canceled { scanned_count } else { total };
-
-        if is_canceled {
-            let _ = finish_task_with_progress(
-                &pool,
-                &task_id,
-                final_progress,
-                final_scanned_hosts,
-                final_status,
-                &chrono::Local::now().to_rfc3339(),
-            )
-            .await;
-        } else {
-            let _ = complete_task(
-                &pool,
-                &task_id,
-                final_status,
-                &chrono::Local::now().to_rfc3339(),
-            )
-            .await;
-        }
-        emit_terminal_audit(
+        let intended = terminal_status(*guard.stop.borrow(), failed, scanned_count, total);
+        let (final_status, final_scanned_hosts) = match db::checkpoint(
+            &pool,
             &task_id,
-            &cidr,
-            final_status,
-            final_scanned_hosts,
-            operation_context_id.as_deref(),
+            scanned_count,
+            intended,
+            &pending_results,
         )
-        .await;
-
+        .await
+        {
+            Ok(status) => (status, scanned_count),
+            Err(error) => {
+                tracing::error!(%error, %task_id, "终态事务失败，保留已提交进度");
+                // 数据库暂时不可写时仅重试失败标记，禁止继续执行或广播虚假的成功。
+                loop {
+                    match db::fail_active(&pool, &task_id).await {
+                        Ok(Some(count)) => break ("failed".to_owned(), count),
+                        Ok(None) => {
+                            remove_progress_channel(&task_id);
+                            return;
+                        }
+                        Err(error) => {
+                            tracing::error!(%error, %task_id, "无法保存失败状态，将重试");
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                    }
+                }
+            }
+        };
+        let final_progress = final_scanned_hosts * 100 / total;
         // 发送最后一条进度广播
         publish_progress(
             &task_id,
@@ -417,13 +421,17 @@ pub fn start_background_scan(request: BackgroundScan) {
             },
         );
 
-        // 为首次连接和短线重连保留事件历史，随后在独立任务中释放广播资源。
-        let finished_task_id = task_id.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            remove_progress_channel(&finished_task_id);
-            remove_cancel_signal(&finished_task_id);
-        });
+        drop(guard);
+        // 终态请求直接读取数据库，关闭已有订阅。
+        remove_progress_channel(&task_id);
+        emit_terminal_audit(
+            &task_id,
+            &cidr,
+            &final_status,
+            final_scanned_hosts,
+            operation_context_id.as_deref(),
+        )
+        .await;
     });
 }
 
@@ -479,28 +487,15 @@ async fn emit_terminal_audit(
     .await;
 }
 
-fn is_stop_requested(shutdown: &watch::Receiver<bool>, cancel: &watch::Receiver<bool>) -> bool {
-    *shutdown.borrow() || *cancel.borrow()
-}
-
-fn should_flush_task_progress(scanned_count: i32, total_hosts: i32, last_flushed: i32) -> bool {
-    scanned_count >= total_hosts || scanned_count - last_flushed >= DB_PROGRESS_FLUSH_INTERVAL
-}
-
-async fn flush_scan_results(pool: &SqlitePool, results: &mut Vec<HostScanResult>) {
-    if results.is_empty() {
-        return;
+/// 中断或子任务异常不能伪装成完成，用户停止保留实际计数。
+fn terminal_status(stop: Stop, failed: bool, count: i32, total: i32) -> &'static str {
+    match stop {
+        Stop::Shutdown => "failed",
+        _ if failed => "failed",
+        Stop::Cancel => "canceled",
+        Stop::Running if count == total => "completed",
+        Stop::Running => "failed",
     }
-
-    if let Err(err) = insert_scan_results(pool, results).await {
-        tracing::error!(
-            error = %err,
-            result_count = results.len(),
-            "failed to insert scan results"
-        );
-        return;
-    }
-    results.clear();
 }
 
 async fn scan_single_host(
@@ -600,6 +595,7 @@ async fn ping_host(host: &str, timeout_secs: f64) -> (String, String) {
     let timeout_val = format!("{}", timeout_secs.max(1.0).round() as i32);
 
     let output = tokio::process::Command::new("ping")
+        .kill_on_drop(true)
         .args(["-c", "1", "-W", &timeout_val, host])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -727,7 +723,54 @@ async fn grab_tcp_banner(addr: SocketAddr, timeout_dur: Duration) -> Option<Stri
 
 #[cfg(test)]
 mod tests {
-    use super::{PortScanDetail, ScanHostResult, ScanProgressUpdate, tcp_host_result};
+    use super::*;
+
+    #[test]
+    fn terminal_reason_requires_all_work_to_be_confirmed() {
+        assert_eq!(terminal_status(Stop::Cancel, false, 3, 10), "canceled");
+        assert_eq!(terminal_status(Stop::Shutdown, false, 3, 10), "failed");
+        assert_eq!(terminal_status(Stop::Running, false, 3, 10), "failed");
+        assert_eq!(terminal_status(Stop::Running, true, 10, 10), "failed");
+        assert_eq!(terminal_status(Stop::Running, false, 10, 10), "completed");
+    }
+
+    /// 只使用永不完成的模拟工作，不创建网络连接。
+    #[tokio::test]
+    async fn cancellation_releases_workers_and_shutdown_waits_for_owner() {
+        let guard = reserve("first").unwrap();
+        assert!(reserve("second").is_none());
+        assert!(!cancel_task("stale"));
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(until_stopped(guard.stop.clone(), async move {
+            started.send(()).unwrap();
+            std::future::pending::<()>().await
+        }));
+        ready.await.unwrap();
+        assert!(cancel_task("first"));
+        assert!(cancel_task("first"));
+        let result = tokio::time::timeout(Duration::from_secs(1), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, None);
+        // 已停止时，即使工作立即就绪，也不能再次执行。
+        assert_eq!(
+            until_stopped(guard.stop.clone(), async { panic!("停止后仍执行") }).await,
+            None::<()>
+        );
+        assert_eq!(*guard.stop.borrow(), Stop::Cancel);
+        drop(guard);
+        let mut second = reserve("second").unwrap();
+        assert!(!cancel_task("first"));
+        let shutdown = tokio::spawn(request_shutdown());
+        second.stop.changed().await.unwrap();
+        assert_eq!(*second.stop.borrow(), Stop::Shutdown);
+        assert!(!shutdown.is_finished());
+        drop(second);
+        shutdown.await.unwrap();
+        assert!(reserve("after").is_none());
+        REGISTRY.lock().unwrap().closing = false;
+    }
 
     fn port(port: u16, status: &str) -> PortScanDetail {
         PortScanDetail {

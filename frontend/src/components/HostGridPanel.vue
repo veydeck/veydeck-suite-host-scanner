@@ -32,6 +32,8 @@ const hostStateVisuals = computed<
   }>
 >(() => [
   { status: "pending", icon: "host-idle", label: t.value.legendIdle },
+  { status: "unscanned", icon: "host-idle", label: t.value.legendUnscanned },
+  { status: "unknown", icon: "host-idle", label: t.value.legendUnknown },
   { status: "scanning", icon: "host-scanning", label: t.value.legendScanning },
   {
     status: "alive-no-port",
@@ -56,6 +58,19 @@ const hostStateVisualMap = computed(
       hostStateVisuals.value.map((item) => [item.status, item]),
     ) as Record<HostVisualState, (typeof hostStateVisuals.value)[number]>,
 );
+
+/** 仅在中断报告中用“未扫描”或“未知”替换空闲图例。 */
+const legend = computed(() => {
+  const missing = Object.values(props.ipStates).find(
+    (item) => item.status === "unscanned" || item.status === "unknown",
+  )?.status;
+  return hostStateVisuals.value.filter(({ status }) => {
+    if (status === "pending" || status === "scanning") return !missing;
+    if (status === "unknown" || status === "unscanned")
+      return status === missing;
+    return true;
+  });
+});
 
 const focusedIndex = ref(0);
 
@@ -179,7 +194,7 @@ watchPostEffect((onCleanup) => {
       </div>
       <div class="host-grid-legend" :aria-label="t.legendTitle">
         <span
-          v-for="item in hostStateVisuals"
+          v-for="item in legend"
           :key="item.status"
           class="legend-item"
           :class="item.status"
@@ -452,6 +467,13 @@ watchPostEffect((onCleanup) => {
   z-index: 10;
   outline: 2px solid var(--vdl-primary);
   box-shadow: var(--vdl-shadow-panel);
+}
+
+.host-grid-cell.unscanned,
+.host-grid-cell.unknown {
+  background: var(--vdl-bg-canvas);
+  border-color: var(--vdl-border-subtle);
+  color: var(--vdl-text-muted);
 }
 
 .host-grid-cell.pending {
