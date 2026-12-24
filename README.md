@@ -6,27 +6,26 @@ Veydeck 是一个可扩展的分布式 Linux 主机运维平台，用于统一�
 
 ## 镜像
 
-```text
-veydeck/host-scanner:latest
-```
-
-## 运行示例
+镜像标签取自 `Cargo.toml` 的 `[package].version`。在源码仓库根目录执行以下命令可运行对应版本，读取版本需要 Python 3.11 或更高版本。
 
 ```bash
+VERSION="$(./set-version.sh --print)"
 docker network create veydeck-suite-network
 docker run --rm \
   --name veydeck-host-scanner \
   --network veydeck-suite-network \
   --cap-add NET_RAW \
   -v veydeck-host-scanner-data:/data \
-  veydeck/host-scanner:latest
+  "veydeck/host-scanner:$VERSION"
 ```
 
 ## 本地构建
 
 ```bash
-./build-image.sh latest
+./build-image.sh
 ```
+
+使用 `./set-version.sh <版本>` 更新套件版本并同步 `Cargo.lock`。在 GitHub Actions 中手动运行 `Publish Docker Image` 时，工作流直接读取所选提交的版本。已有同名标签指向其他提交时会中止发布。
 
 本仓库只维护套件源码和 Docker 镜像。`.vsp` 套件交付包由 `veydeck-suites` 仓库统一维护和发布。
 
