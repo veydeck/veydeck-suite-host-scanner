@@ -29,6 +29,25 @@ export function useHostScanner() {
   const timeout = ref(1);
   const maxConcurrency = ref(32);
 
+  const initializing = ref(true);
+  // 恢复的任务快照不包含并发上限，不能把表单默认值作为实测参数展示。
+  const restoredTaskId = ref<string | null>(null);
+  const displayConcurrency = computed(() =>
+    isScanning.value &&
+    restoredTaskId.value &&
+    restoredTaskId.value === currentTaskId.value
+      ? null
+      : maxConcurrency.value,
+  );
+  const configDraft = ref<{
+    cidr: string;
+    scanType: "tcp" | "icmp";
+    ports: string;
+    timeout: number | null;
+    maxConcurrency: number | null;
+    readOnly: boolean;
+  } | null>(null);
+
   const currentTaskId = ref<string | null>(null);
   const scanProgress = ref(0);
   const scannedHosts = ref(0);
@@ -142,6 +161,7 @@ export function useHostScanner() {
    * @description 将受支持的 IPv4 CIDR 转换为网格 IP 列表。
    */
   function parseCidr(cidrValue: string): string[] {
+    if (!/^(?:\d{1,3}\.){3}\d{1,3}\/\d{2}$/.test(cidrValue.trim())) return [];
     const [ip, maskValue] = cidrValue.trim().split("/");
     if (!ip || !maskValue) return [];
 
@@ -181,6 +201,44 @@ export function useHostScanner() {
     list.forEach((ip) => {
       ipStates[ip] = { status: "pending" };
     });
+  }
+
+  /** 打开时复制已应用的设置，关闭时丢弃草稿。运行中打开的窗口始终只读。 */
+  function openConfig() {
+    configError.value = "";
+    configDraft.value = {
+      cidr: cidr.value,
+      scanType: scanType.value,
+      ports: ports.value,
+      timeout: timeout.value,
+      maxConcurrency: displayConcurrency.value,
+      readOnly: isScanning.value,
+    };
+  }
+
+  /** 只更新下次扫描的参数，保留当前报告的网格和统计。 */
+  function saveConfig() {
+    const draft = configDraft.value;
+    if (
+      !draft ||
+      draft.readOnly ||
+      isScanning.value ||
+      !draft.timeout ||
+      !draft.maxConcurrency
+    )
+      return;
+    const target = draft.cidr.trim();
+    if (!parseCidr(target).length) {
+      configError.value = t.value.invalidCidrError;
+      return;
+    }
+    cidr.value = target;
+    scanType.value = draft.scanType;
+    ports.value = draft.ports;
+    timeout.value = draft.timeout;
+    maxConcurrency.value = draft.maxConcurrency;
+    if (!selectedTask.value) initIpGrid();
+    configDraft.value = null;
   }
 
   /**
@@ -315,8 +373,8 @@ export function useHostScanner() {
     scanProgress.value = task.progress;
     scannedHosts.value = task.scanned_hosts;
     totalHosts.value = task.total_hosts;
-    currentHost.value =
-      task.scanned_hosts > 0 ? t.value.executing : t.value.readyToScan;
+    currentHost.value = "";
+    restoredTaskId.value = task.id;
     isScanning.value = true;
     isCanceling.value = false;
     configError.value = "";
@@ -461,6 +519,7 @@ export function useHostScanner() {
     if (isScanning.value) return;
     const hosts = parseCidr(cidr.value);
     if (hosts.length === 0) {
+      openConfig();
       configError.value = t.value.invalidCidrError;
       return;
     }
@@ -471,7 +530,7 @@ export function useHostScanner() {
     scanProgress.value = 0;
     scannedHosts.value = 0;
     totalHosts.value = hosts.length;
-    currentHost.value = t.value.readyToScan;
+    currentHost.value = "";
     currentResults.value = [];
     selectedTask.value = null;
     scanDuration.value = 0;
@@ -637,6 +696,7 @@ export function useHostScanner() {
       const tasks = await fetchTasksList();
       initIpGrid();
       await restoreRunningTask(tasks);
+      initializing.value = false;
     })();
   });
 
@@ -654,9 +714,12 @@ export function useHostScanner() {
     cidr,
     scanType,
     scanTypeOptions,
-    ports,
-    timeout,
-    maxConcurrency,
+    displayConcurrency,
+    initializing,
+    currentTaskId,
+    configDraft,
+    openConfig,
+    saveConfig,
     scanProgress,
     scannedHosts,
     totalHosts,

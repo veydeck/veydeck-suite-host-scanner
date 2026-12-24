@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { nextTick, ref } from "vue";
+import { computed, nextTick, ref } from "vue";
 import {
   VeyToast,
   VeyButton,
   VeyEmpty,
+  VeyDialog,
+  VeyFormItem,
   VeyIcon,
   VeyInput,
   VeySelect,
@@ -22,9 +24,12 @@ const {
   cidr,
   scanType,
   scanTypeOptions,
-  ports,
-  timeout,
-  maxConcurrency,
+  initializing,
+  currentTaskId,
+  configDraft,
+  openConfig,
+  saveConfig,
+  displayConcurrency,
   scanProgress,
   scannedHosts,
   totalHosts,
@@ -55,6 +60,37 @@ const {
   fetchTasksList,
   handleHistoryItemClick,
 } = useHostScanner();
+
+const configForm = ref<HTMLFormElement>();
+// 历史报告使用自己的进度，避免沿用上一次实时任务的数据。
+const progress = computed(() =>
+  isScanning.value ? scanProgress.value : (selectedTask.value?.progress ?? 0),
+);
+const scanned = computed(() =>
+  isScanning.value
+    ? scannedHosts.value
+    : (selectedTask.value?.scanned_hosts ?? 0),
+);
+const total = computed(() =>
+  isScanning.value
+    ? totalHosts.value
+    : (selectedTask.value?.total_hosts ?? ipList.value.length),
+);
+const taskStatus = computed(() => {
+  if (initializing.value) return t.value.loading;
+  if (isCanceling.value) return t.value.cancelingScan;
+  if (isScanning.value) return t.value.legendScanning;
+  switch (selectedTask.value?.status) {
+    case "completed":
+      return t.value.completed;
+    case "canceled":
+      return t.value.stopped;
+    case "failed":
+      return t.value.failed;
+    default:
+      return t.value.waiting;
+  }
+});
 
 const activeWorkspacePanel = ref<"hosts" | "report">("hosts");
 
@@ -123,170 +159,112 @@ function portBannerText(port: PortScanDetail) {
         </div>
       </div>
 
-      <div class="env-badges" v-if="networkInfo">
-        <VeyTag type="default">
-          <span class="badge-label">{{ t.network }}</span>
-          <span class="badge-val">{{ networkInfo.networkMode }}</span>
-        </VeyTag>
-        <VeyTag :type="networkInfo.capNetRaw ? 'success' : 'danger'">
-          <span class="badge-label">ICMP</span>
-          <span class="badge-val">{{
-            networkInfo.capNetRaw ? t.available : t.limited
-          }}</span>
-        </VeyTag>
-        <VeyTag type="primary">
-          <span class="badge-label">{{ t.containerIp }}</span>
-          <span class="badge-val">{{ networkInfo.containerIp }}</span>
-        </VeyTag>
+      <div class="environment" data-slot="environment">
+        <div class="env-badges" v-if="networkInfo">
+          <VeyTag type="default">
+            <span class="badge-label">{{ t.network }}</span>
+            <span class="badge-val">{{ networkInfo.networkMode }}</span>
+          </VeyTag>
+          <VeyTag :type="networkInfo.capNetRaw ? 'success' : 'danger'">
+            <span class="badge-label">ICMP</span>
+            <span class="badge-val">{{
+              networkInfo.capNetRaw ? t.available : t.limited
+            }}</span>
+          </VeyTag>
+          <VeyTag type="primary">
+            <span class="badge-label">{{ t.containerIp }}</span>
+            <span class="badge-val">{{ networkInfo.containerIp }}</span>
+          </VeyTag>
+        </div>
+        <div v-else-if="isFetchingEnv" class="env-loading">
+          {{ t.fetchingEnv }}
+        </div>
+        <VeyButton
+          v-else
+          data-ui="retry-environment"
+          size="small"
+          @click="fetchNetworkEnv(true)"
+          >{{ t.retryEnvironment }}</VeyButton
+        >
       </div>
-      <div v-else-if="isFetchingEnv" class="env-loading">
-        {{ t.fetchingEnv }}
+      <div class="scan-actions" data-slot="scan-actions">
+        <VeyButton
+          data-ui="scan-config"
+          :disabled="initializing"
+          @click="openConfig"
+          >{{ t.scanConfig }}</VeyButton
+        >
+        <VeyButton
+          v-if="isScanning"
+          class="scan-action"
+          data-ui="cancel-scan"
+          type="danger"
+          :disabled="isCanceling || !currentTaskId"
+          @click="cancelScan"
+        >
+          {{ isCanceling ? t.cancelingScan : t.cancelScan }}
+        </VeyButton>
+        <VeyButton
+          v-else
+          class="scan-action"
+          data-ui="start-scan"
+          type="primary"
+          :disabled="initializing || !!openingTask"
+          @click="startScan"
+          >{{ t.startScan }}</VeyButton
+        >
       </div>
-      <VeyButton
-        v-else
-        data-ui="retry-environment"
-        size="small"
-        @click="fetchNetworkEnv(true)"
-        >{{ t.retryEnvironment }}</VeyButton
-      >
     </div>
 
     <div class="app-body" data-slot="content">
       <div class="body-left" data-ui="scan-control">
-        <!-- 配置面板 -->
-        <section class="panel config-panel">
-          <div class="panel-header">
-            <VeyIcon name="settings" :size="16" />
-            <span>{{ t.scanConfig }}</span>
-          </div>
-          <div class="panel-body">
-            <div class="form-group">
-              <label for="scan-cidr">{{ t.targetCidr }}</label>
-              <VeyInput
-                id="scan-cidr"
-                v-model="cidr"
-                @update:model-value="configError = ''"
-                :aria-label="t.targetCidr"
-                type="text"
-                :placeholder="t.cidrPlaceholder"
-                :aria-invalid="!!configError"
-                :aria-describedby="configError ? 'cidr-error' : undefined"
-                :disabled="isScanning"
-              />
-              <span
-                v-if="configError"
-                id="cidr-error"
-                role="alert"
-                class="field-error"
-                >{{ configError }}</span
-              >
-            </div>
-
-            <div class="form-row">
-              <div class="form-group flex-1">
-                <label for="scan-mode">{{ t.scanMode }}</label>
-                <VeySelect
-                  id="scan-mode"
-                  v-model="scanType"
-                  :aria-label="t.scanMode"
-                  :options="scanTypeOptions"
-                  :disabled="isScanning"
-                />
-              </div>
-
-              <div class="form-group flex-1">
-                <label for="scan-timeout">{{ t.timeoutSec }}</label>
-                <VeyInput
-                  id="scan-timeout"
-                  v-model="timeout"
-                  :aria-label="t.timeoutSec"
-                  type="number"
-                  step="0.1"
-                  min="0.1"
-                  max="5.0"
-                  :disabled="isScanning"
-                />
-              </div>
-            </div>
-
-            <div class="form-group" v-if="scanType === 'tcp'">
-              <label for="scan-ports">{{ t.portsLabel }}</label>
-              <VeyInput
-                id="scan-ports"
-                v-model="ports"
-                :aria-label="t.portsLabel"
-                type="text"
-                :placeholder="t.portsPlaceholder"
-                :disabled="isScanning"
-              />
-            </div>
-
-            <div class="form-group">
-              <label for="scan-concurrency">{{ t.concurrencyLimit }}</label>
-              <VeyInput
-                id="scan-concurrency"
-                v-model="maxConcurrency"
-                :aria-label="t.concurrencyLimit"
-                type="number"
-                min="1"
-                max="256"
-                :disabled="isScanning"
-              />
-            </div>
-
-            <div class="action-buttons">
-              <VeyButton
-                class="scan-action"
-                data-ui="start-scan"
-                type="secondary"
-                size="large"
-                :loading="isScanning"
-                :disabled="isScanning"
-                @click="startScan"
-              >
-                {{ isScanning ? t.scanning : t.startScan }}
-              </VeyButton>
-              <VeyButton
-                v-if="isScanning"
-                class="scan-action"
-                data-ui="cancel-scan"
-                type="danger"
-                size="large"
-                :loading="isCanceling"
-                :disabled="isCanceling"
-                @click="cancelScan"
-              >
-                {{ isCanceling ? t.cancelingScan : t.cancelScan }}
-              </VeyButton>
-            </div>
-          </div>
-        </section>
-
-        <!-- 实时扫描看板/指标 -->
-        <section
-          class="panel stats-panel"
-          v-if="isScanning || stats.totalAlive > 0"
-        >
+        <section class="panel stats-panel" data-ui="scan-overview">
           <div class="panel-header">
             <VeyIcon name="chart" :size="16" />
             <span>{{ t.scanOverview }}</span>
           </div>
           <div class="panel-body">
-            <!-- 实时进度条 -->
-            <div class="progress-bar-container" v-if="isScanning">
+            <div class="config-summary" data-slot="config-summary">
+              <strong>{{ isScanning ? t.scanConfig : t.nextScan }}</strong>
+              <dl>
+                <dt>{{ t.targetNetwork }}</dt>
+                <dd class="font-mono">{{ cidr }}</dd>
+                <dt>{{ t.scanMode }}</dt>
+                <dd>
+                  {{ scanType === "tcp" ? t.tcpModeLabel : t.icmpModeLabel }}
+                </dd>
+                <dt>{{ t.concurrencyLimit }}</dt>
+                <dd>{{ displayConcurrency ?? "—" }}</dd>
+              </dl>
+            </div>
+            <div class="progress-bar-container" data-slot="scan-progress">
               <div class="progress-bar-header">
-                <span>{{ t.executing }}</span>
-                <span>{{ scanProgress }}%</span>
+                <span role="status">{{ taskStatus }}</span>
+                <span>{{ progress }}%</span>
               </div>
-              <div class="progress-bar-track">
+              <div v-if="selectedTask && !isScanning" class="report-target">
+                {{ t.reportTarget(selectedTask.cidr) }}
+              </div>
+              <div
+                class="progress-bar-track"
+                role="progressbar"
+                :aria-label="t.scanOverview"
+                :aria-valuenow="progress"
+              >
                 <div
                   class="progress-bar-fill"
-                  :style="{ width: scanProgress + '%' }"
+                  :style="{ width: progress + '%' }"
                 ></div>
               </div>
               <div class="progress-meta">
-                <span>{{ t.progress(scannedHosts, totalHosts) }}</span>
-                <span>{{ t.currentIp(currentHost) }}</span>
+                <span>{{ t.progress(scanned, total) }}</span>
+                <span>{{ t.remaining(Math.max(0, total - scanned)) }}</span>
+              </div>
+              <div
+                v-if="isScanning && currentHost && currentHost !== 'finished'"
+                class="progress-meta"
+              >
+                {{ t.currentIp(currentHost) }}
               </div>
             </div>
 
@@ -304,13 +282,17 @@ function portBannerText(port: PortScanDetail) {
                   stats.openPortCount
                 }}</span>
               </div>
-              <div class="stat-card" v-if="isScanning">
-                <span class="stat-label">{{ t.elapsedTime }}</span>
-                <span class="stat-val font-mono">{{ scanDuration }}s</span>
+              <div class="stat-card">
+                <span class="stat-label">{{
+                  isScanning ? t.elapsedTime : t.totalTime
+                }}</span>
+                <span class="stat-val font-mono"
+                  >{{ isScanning ? scanDuration : totalTime }}s</span
+                >
               </div>
-              <div class="stat-card" v-else-if="selectedTask">
-                <span class="stat-label">{{ t.totalTime }}</span>
-                <span class="stat-val font-mono">{{ totalTime }}s</span>
+              <div class="stat-card">
+                <span class="stat-label">{{ t.scannedHosts }}</span>
+                <span class="stat-val">{{ scanned }}</span>
               </div>
             </div>
 
@@ -562,6 +544,97 @@ function portBannerText(port: PortScanDetail) {
         </div>
       </div>
     </div>
+    <VeyDialog
+      :visible="!!configDraft"
+      data-ui="scan-config-dialog"
+      :title="t.scanConfig"
+      width="520px"
+      :close-label="t.close"
+      @close="configDraft = null"
+    >
+      <form
+        v-if="configDraft"
+        ref="configForm"
+        class="scan-config-form"
+        @submit.prevent="saveConfig"
+      >
+        <VeyFormItem
+          :label="t.targetCidr"
+          for="scan-cidr"
+          :error="configError"
+          error-id="cidr-error"
+        >
+          <VeyInput
+            id="scan-cidr"
+            v-model="configDraft.cidr"
+            :placeholder="t.cidrPlaceholder"
+            :invalid="!!configError"
+            :aria-describedby="configError ? 'cidr-error' : undefined"
+            :disabled="configDraft.readOnly"
+            @update:model-value="configError = ''"
+          />
+        </VeyFormItem>
+        <VeyFormItem :label="t.scanMode" for="scan-mode">
+          <VeySelect
+            id="scan-mode"
+            v-model="configDraft.scanType"
+            :options="scanTypeOptions"
+            :aria-label="t.scanMode"
+            :disabled="configDraft.readOnly"
+          />
+        </VeyFormItem>
+        <VeyFormItem
+          v-if="configDraft.scanType === 'tcp'"
+          :label="t.portsLabel"
+          for="scan-ports"
+        >
+          <VeyInput
+            id="scan-ports"
+            v-model="configDraft.ports"
+            :placeholder="t.portsPlaceholder"
+            :disabled="configDraft.readOnly"
+          />
+        </VeyFormItem>
+        <div class="config-numbers">
+          <VeyFormItem :label="t.timeoutSec" for="scan-timeout">
+            <VeyInput
+              id="scan-timeout"
+              v-model="configDraft.timeout"
+              type="number"
+              step="0.1"
+              min="0.1"
+              max="5"
+              :disabled="configDraft.readOnly"
+            />
+          </VeyFormItem>
+          <VeyFormItem :label="t.concurrencyLimit" for="scan-concurrency">
+            <VeyInput
+              id="scan-concurrency"
+              placeholder="—"
+              v-model="configDraft.maxConcurrency"
+              type="number"
+              min="1"
+              max="256"
+              :disabled="configDraft.readOnly"
+            />
+          </VeyFormItem>
+        </div>
+      </form>
+      <template #footer>
+        <VeyButton data-ui="dismiss-config" @click="configDraft = null">{{
+          configDraft?.readOnly ? t.close : t.cancel
+        }}</VeyButton>
+        <VeyButton
+          v-if="configDraft && !configDraft.readOnly"
+          type="primary"
+          data-ui="save-config"
+          :disabled="!configDraft.timeout || !configDraft.maxConcurrency"
+          @click="configForm?.requestSubmit()"
+          >{{ t.saveConfig }}</VeyButton
+        >
+      </template>
+    </VeyDialog>
+
     <VeyToast :toasts="toasts" :close-label="t.close" @close="closeToast" />
     <!-- 删除确认弹窗 -->
     <VeyModal
@@ -618,14 +691,30 @@ body,
 
 /* 顶部栏 */
 .app-header {
-  height: 60px;
   min-height: 60px;
+  flex-shrink: 0;
+  gap: var(--vdl-space-4);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 var(--vdl-space-5);
+  padding: var(--vdl-space-2) var(--vdl-space-5);
   background-color: var(--vdl-bg-base);
   border-bottom: 1px solid var(--vdl-border-subtle);
+}
+
+.environment {
+  margin-left: auto;
+  min-width: 0;
+}
+
+.scan-actions {
+  flex: none;
+  display: flex;
+  gap: var(--vdl-space-2);
+}
+
+.scan-action {
+  min-width: 88px;
 }
 
 .header-logo {
@@ -679,6 +768,8 @@ body,
 
 .env-badges {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
   gap: var(--vdl-space-2);
 }
@@ -813,77 +904,60 @@ body,
   padding: var(--vdl-space-4);
 }
 
-.config-panel,
 .stats-panel {
   flex: 1 1 0;
   min-height: 0;
 }
 
-.config-panel .panel-body,
 .stats-panel .panel-body {
   flex: 1;
   overflow: auto;
   overscroll-behavior: contain;
 }
 
-/* 配置表单 */
-.form-group {
-  margin-bottom: var(--vdl-space-3);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.form-group label {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--vdl-text-secondary);
-}
-
-.form-group .vl-input-wrapper {
+/* 配置窗口与当前设置摘要 */
+.scan-config-form .vl-input-wrapper,
+.scan-config-form .vl-select {
   width: 100%;
+  box-sizing: border-box;
 }
 
-.form-group .vl-input {
-  font-size: 13px;
-}
-
-.form-group .vl-select {
-  font-size: 11px;
-}
-
-.form-group .vl-select-trigger {
-  height: 28px;
-  padding: 0 8px;
-}
-
-.form-group .vl-select .vl-select-label {
-  font-size: 11px !important;
-}
-
-.vl-select-options .vl-select-option {
-  font-size: 11px !important;
-  padding: 4px var(--vdl-space-3) !important;
-}
-
-.form-row {
-  display: flex;
+.config-numbers {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--vdl-space-3);
 }
 
-.flex-1 {
-  flex: 1;
+.config-numbers .vl-form-item {
+  min-width: 0;
+  margin-bottom: 0;
 }
 
-.action-buttons {
-  margin-top: var(--vdl-space-4);
-  display: flex;
-  flex-direction: column;
-  gap: var(--vdl-space-2);
+.config-summary {
+  font-size: var(--vdl-font-body-sm);
 }
 
-.scan-action {
-  width: 100%;
+.config-summary dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--vdl-space-2) var(--vdl-space-3);
+  margin: var(--vdl-space-3) 0 var(--vdl-space-4);
+}
+
+.config-summary dt {
+  color: var(--vdl-text-muted);
+}
+
+.config-summary dd {
+  margin: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.report-target {
+  font-size: var(--vdl-font-caption);
+  margin-bottom: var(--vdl-space-2);
+  overflow-wrap: anywhere;
 }
 
 /* 进度条 */
@@ -904,7 +978,7 @@ body,
 
 .progress-bar-track {
   height: 6px;
-  background: var(--vdl-bg-muted);
+  background: var(--vdl-border-default);
   border-radius: 99px;
   overflow: hidden;
 }
@@ -1041,10 +1115,6 @@ body:has([data-page="host-scanner"]) .vl-toast-container {
   display: grid;
   place-items: center;
   color: var(--vdl-text-muted);
-}
-.field-error {
-  color: var(--vdl-danger);
-  font-size: 12px;
 }
 .refresh-history {
   margin-left: auto;
@@ -1290,16 +1360,23 @@ body:has([data-page="host-scanner"]) .vl-toast-container {
 
 @media (max-width: 980px) {
   .app-header {
-    height: auto;
-    min-height: 60px;
-    align-items: flex-start;
-    gap: var(--vdl-space-3);
-    padding-block: var(--vdl-space-3);
+    gap: var(--vdl-space-2);
+    padding-inline: var(--vdl-space-3);
   }
 
-  .env-badges {
-    justify-content: flex-end;
-    flex-wrap: wrap;
+  .body-right .vl-tabs-nav {
+    gap: var(--vdl-space-2);
+  }
+
+  .body-right .vl-tabs-item {
+    padding-inline: var(--vdl-space-2);
+    white-space: normal;
+    height: auto;
+    min-height: 40px;
+  }
+
+  .logo-title p {
+    display: none;
   }
 
   .body-left {
@@ -1309,7 +1386,12 @@ body:has([data-page="host-scanner"]) .vl-toast-container {
 }
 
 @media (max-width: 760px) {
-  .env-badges {
+  .app-header {
+    flex-wrap: wrap;
+  }
+
+  .environment:has(.env-badges),
+  .environment:has(.env-loading) {
     display: none;
   }
 
@@ -1322,24 +1404,37 @@ body:has([data-page="host-scanner"]) .vl-toast-container {
   .body-right {
     padding: var(--vdl-space-3);
   }
+}
 
-  .logo-title p {
-    display: none;
+@media (max-width: 620px) {
+  .scan-actions {
+    margin-left: auto;
+  }
+
+  .app-body {
+    flex-direction: column;
+    overflow-y: auto;
+  }
+
+  .body-left {
+    width: 100%;
+    flex: none;
+    border-right: 0;
+    padding-bottom: 0;
+  }
+
+  .stats-panel {
+    flex: auto;
+  }
+
+  .body-right {
+    flex: 1 0 440px;
   }
 }
 
 @media (max-height: 700px) {
-  .ports-chart-container {
-    display: none;
-  }
-
   .panel-body {
     padding: var(--vdl-space-3);
-  }
-
-  .form-group {
-    margin-bottom: var(--vdl-space-2);
-    gap: var(--vdl-space-1);
   }
 
   .stat-card {
@@ -1348,6 +1443,25 @@ body:has([data-page="host-scanner"]) .vl-toast-container {
 
   .stat-val {
     font-size: 18px;
+  }
+}
+
+@media (max-height: 550px) {
+  [data-ui="scan-config-dialog"] .vl-dialog-card {
+    max-height: calc(100% - var(--vdl-space-4));
+  }
+
+  [data-ui="scan-config-dialog"]
+    :is(.vl-dialog-header, .vl-dialog-footer, .vl-dialog-body) {
+    padding-block: var(--vdl-space-2);
+  }
+
+  .scan-config-form .vl-form-item {
+    gap: var(--vdl-space-1);
+  }
+
+  .scan-config-form > .vl-form-item {
+    margin-bottom: var(--vdl-space-2);
   }
 }
 </style>
