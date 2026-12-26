@@ -1,5 +1,5 @@
 name: Publish Docker Image
-run-name: Publish veydeck/host-scanner:0.1.0-alpha.3
+run-name: Publish veydeck/host-scanner:0.1.0-alpha.4
 
 on:
   workflow_dispatch:
